@@ -5,3 +5,6 @@ Description=Technion VPN jump: DNS guard + srv3 reachability check, popup when t
 Type=oneshot
 Environment=PATH=%h/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=%h/bin/vpn-watch
+# 28 Nov 2026: a hung run kept this oneshot "activating" for 28 hours, so the timer never fired again
+# (oneshot units have no start timeout by default). vpn-watch cuts vpn-relogin at 8 min; this is the backstop.
+TimeoutStartSec=12min

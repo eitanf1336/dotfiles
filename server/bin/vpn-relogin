@@ -45,7 +45,7 @@ if ! logged_in; then
   # report "password not filled" for 4.5 hours)
   n=$(vpn-prune-tabs all); [ "${n:-0}" -gt 0 ] 2>/dev/null && say "closed $n stale sign-in tabs"
   say "signed out, opening the EU sign-in page"
-  xdg-open "$EU_URL" >/dev/null 2>&1; sleep 15
+  timeout 40 xdg-open "$EU_URL" >/dev/null 2>&1; sleep 15   # the wrapper returns at once since 28 Nov 2026; timeout is a backstop
   w=$(chrome_win); [ -n "$w" ] || { say "no Chrome window"; shot no-chrome; exit 4; }
   xdotool windowactivate --sync "$w"; eval "$(xdotool getwindowgeometry --shell "$w")"
   shot 1-signin

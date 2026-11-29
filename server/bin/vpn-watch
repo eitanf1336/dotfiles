@@ -10,12 +10,14 @@
 #     and if that fails pop a laptop notification + WhatsApp "My Claude": "Technion VPN dropped:
 #     open localhost:7830 and log in" (or "needs your phone" when Microsoft asks for MFA).
 #     Once per outage, then a reminder every 2 h. Recovery is logged and popped.
+#     vpn-relogin gets at most RELOGIN_LIMIT seconds; vpn-watch.service has TimeoutStartSec as a backstop.
 # Off switch (rollback, the laptop owns the VPN again): touch ~/.config/vpn-jump/off
 set -u
 STATE="$HOME/.local/state"; mkdir -p "$STATE"
 LOG="$STATE/vpn-jump.log"; ST="$STATE/vpn-watch.state"
 SRV3=132.68.161.39
 REMIND=$((2*3600))
+RELOGIN_LIMIT=480   # 28 Nov 2026: vpn-relogin hung 28 h on a blocking xdg-open; a real login takes 1 to 4 min
 log() { printf '%s watch %s\n' "$(date '+%F %T')" "$*" >>"$LOG"; }
 
 dns_guard() {   # our three RETURN rules must exist AND sit above the helper's DNAT (it may re-insert at the top)
@@ -150,6 +152,7 @@ if up; then
 fi
 
 [ "$state" != down ] && { since=$now; last_alert=0; log "DOWN (srv3 via: $(ip route get "$SRV3" 2>/dev/null | head -1 | grep -o 'dev [a-z0-9]*'), tcp srv3:22 no)"; }
+echo "down $since $last_alert" >"$ST"   # before the login try: a run cut off below still keeps the outage clock
 LAST="$STATE/vpn-relogin.last"   # at most one robot login try per 15 min, so it never fights a human in the tab
 msg="Technion VPN dropped: open localhost:7830 and log in (srv3 unreachable through the server)"
 # 15 Nov 2026: two of the day's drops were the home wifi vanishing for 2 minutes; the app then sits on
@@ -159,7 +162,9 @@ fast=0; rc=0
 if logged_in && [ "$(proxy_state)" = disconnected ] && ip route show default dev wlo1 2>/dev/null | grep -q .; then fast=1; fi
 if [ -x "$HOME/bin/vpn-relogin" ] && { [ $fast = 1 ] || [ -z "$(find "$LAST" -mmin -15 2>/dev/null)" ]; }; then
   [ $fast = 1 ] && log "fast path: signed in, tunnel disconnected, clicking Connect" || touch "$LAST"
-  "$HOME/bin/vpn-relogin" >>"$LOG" 2>&1; rc=$?
+  # time limit (28 Nov 2026): whatever hangs inside, this run ends, the next tick runs and the alert below fires
+  timeout -k 20 "$RELOGIN_LIMIT" "$HOME/bin/vpn-relogin" >>"$LOG" 2>&1; rc=$?
+  { [ $rc = 124 ] || [ $rc = 137 ]; } && log "vpn-relogin cut off after $((RELOGIN_LIMIT / 60)) min (hung)"
   log "vpn-relogin rc=$rc"
   if [ $rc = 0 ] && up; then log "relogin worked"; echo "up $now 0" >"$ST"; exit 0; fi
   [ $rc = 5 ] && msg="Technion VPN needs you: Microsoft wants your phone (Authenticator) or password. Open localhost:7830"

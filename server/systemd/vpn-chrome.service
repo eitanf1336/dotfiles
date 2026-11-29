@@ -1,0 +1,24 @@
+[Unit]
+Description=Technion VPN jump: the sign-in browser (Google Chrome, vpn-jump profile, debugging port 9333) on display :81
+# 28 Nov 2026: always up, so vpn-xdg-open only hands it a tab and never starts Chrome in its caller's
+# foreground (that hung vpn-relogin and vpn-watch.service for 28 hours, 26 to 28 Nov 2026).
+# The tunnel belongs to the app (vpn-p81), not to this browser: restarting it never drops the VPN.
+Requires=vpn-xvfb.service
+After=vpn-xvfb.service vpn-wm.service
+ConditionPathExists=!%h/.config/vpn-jump/off
+StartLimitIntervalSec=0
+
+[Service]
+Environment=DISPLAY=:81
+# the vpn-jump bin first: Chrome passes perimeter81:// callbacks to "xdg-open", which must be the wrapper
+Environment=PATH=%h/.local/share/vpn-jump/bin:%h/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStartPre=/bin/sleep 2
+ExecStart=%h/.local/share/vpn-jump/bin/xdg-open --browser-main
+Restart=always
+RestartSec=5
+# backstop for the 15 Nov 2026 pile-up (317 sign-in tabs, 13 GB): past 3 GB the browser restarts fresh
+MemoryMax=3G
+OOMPolicy=stop
+
+[Install]
+WantedBy=default.target

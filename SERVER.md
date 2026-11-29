@@ -82,6 +82,7 @@ laptop reaches srv3 through it. Connected for the first time 29 Oct 2026 23:21.
   `vpn-xvfb` (virtual display :81, 1280x800), `vpn-wm` (openbox), `vpn-vnc` (x11vnc on 127.0.0.1:5981, no password,
   localhost only), `vpn-novnc` (websockify + noVNC on **127.0.0.1:7830**), `vpn-p81` (the app,
   `/opt/Perimeter81/perimeter81`, same 10.0.3.933 .deb as the laptop, `~/Downloads/Perimeter81_10.0.3.933.deb`),
+  `vpn-chrome` (the sign-in browser, always up, restarted if it dies; since 28 Nov 2026, see "Login browser"),
   `vpn-watch.timer` (every 2 min, `server/bin/vpn-watch` -> server `~/bin/vpn-watch`; also re-applies the split tunnel), and the root
   `perimeter81helper.service` from the package.
 - **The screen**: http://localhost:7830 on the laptop (server-link port) shows display :81 in a browser tab.
@@ -127,8 +128,28 @@ laptop reaches srv3 through it. Connected for the first time 29 Oct 2026 23:21.
   `~/.local/share/vpn-jump/bin/xdg-open`, first on vpn-p81's PATH): Google Chrome stable (official .deb,
   `/opt/google/chrome`, updates via Google's apt repo) with that profile. It hands `perimeter81://` callbacks
   straight to the app and logs only scheme://host/path (callbacks carry tokens). Fallbacks in the wrapper:
-  Playwright's Chrome for Testing, then the snap Chromium (which cannot pass the callback on).
-  Note the app's own "Sign In" button opens the US page; use the EU URL above instead.
+  Playwright's Chrome for Testing, then the snap Chromium (which cannot pass the callback on), each started as
+  its own transient unit. Note the app's own "Sign In" button opens the US page; use the EU URL above instead.
+- **The 28-hour outage and the fix (26 to 28 Nov 2026)**: the VPN dropped at 19:53 on 26 Nov and stayed down
+  28 hours, nobody was told. Cause: the wrapper used to `exec` Chrome in the foreground. With a Chrome already up
+  on the profile that call only hands the URL over and returns; with none up (it had died some time after
+  11:52 that day, the journal no longer says why) the call BECOMES the browser and never returns. So
+  `vpn-relogin` hung at "opening the EU sign-in page", `vpn-watch.service` (a oneshot, no start timeout by
+  default) stayed "activating", the timer never fired again and the alert never ran. Fix:
+  (1) the browser is its own unit, `server/systemd/vpn-chrome.service` (`Restart=always`, `MemoryMax=3G` as a
+  backstop for the tab pile-up, `ConditionPathExists=!~/.config/vpn-jump/off`), running the wrapper as
+  `xdg-open --browser-main`, which execs Chrome on about:blank with the same flags (plus
+  `--hide-crash-restore-bubble`). If another Chrome holds the profile it waits for that one to exit instead of
+  starting a second (a second start would only hand it a tab and exit, and the restart loop would pile up tabs).
+  (2) The wrapper never blocks: it opens a page as a new tab through the debugging port (`PUT /json/new`), and
+  if the port is down it starts the unit first, waits at most 20 s, logs and returns. (3) Time limits:
+  `vpn-watch` runs `vpn-relogin` under `timeout 480` (logs "vpn-relogin cut off after 8 min (hung)"), writes
+  its "down since" state before the login try, and `vpn-watch.service` has `TimeoutStartSec=12min` as the
+  backstop; `vpn-relogin` calls `timeout 40 xdg-open`. So whatever hangs, the next tick runs and the
+  "Technion VPN dropped" alert fires after 10 minutes. Note: Chrome moves its own browser process into an
+  `app-com.google.Chrome-<pid>.scope`; systemd still tracks it as the unit's main PID (stop and restart work).
+  Tested 29 Nov 2026 with the tunnel up; a full signed-out robot login through the new wrapper was NOT tested
+  then (it would drop the tunnel): the first real 8-hourly drop is that test, check the log after it.
 - **App settings** (gear, bottom left): Connect on launch, Always-On VPN, Automatic Wi-Fi Security, Trusted
   Wi-Fi, notifications and Automatic Updates are all "Set by Admin"; there is no auto-reconnect switch in the UI
   (its policy value is off). Token lifetimes: access 8 h / 16 h, refresh 24 h / 14.6 days,
@@ -145,10 +166,10 @@ laptop reaches srv3 through it. Connected for the first time 29 Oct 2026 23:21.
   -> `ProxyJump server`: direct if the LAPTOP's own VPN carries srv3, through the server otherwise. The srv3 key
   stays on the laptop (passphrase + agent); the server only forwards TCP. 29 Oct: `ssh srv3` 1.1 s, 10 MB in 1.9 s.
 - **Rollback** (laptop owns the VPN again): on the server
-  `touch ~/.config/vpn-jump/off; systemctl --user disable --now vpn-p81 vpn-watch.timer` (Disconnect and sign out
+  `touch ~/.config/vpn-jump/off; systemctl --user disable --now vpn-p81 vpn-chrome vpn-watch.timer` (Disconnect and sign out
   in the app first, through localhost:7830), then connect the laptop's Perimeter81 app (EU workspace, Microsoft
   sign-in). Never have both connected at once. Forward again: `rm ~/.config/vpn-jump/off;
-  systemctl --user enable --now vpn-p81 vpn-watch.timer`, then `ssh server vpn-relogin`.
+  systemctl --user enable --now vpn-p81 vpn-chrome vpn-watch.timer`, then `ssh server vpn-relogin`.
 - Logs: `~/.local/state/vpn-jump.log` (watch, relogin, redacted xdg-open lines) on the server; the app's own log is
   `~/.config/Perimeter81/logs/gui.log`.
 
