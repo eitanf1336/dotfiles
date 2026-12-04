@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# Do exactly what Super+B does (blackout-screen@eitan.local), from code, on any
+# or all monitors. Talks to the extension's D-Bus API on the GNOME Shell bus.
+#
+#   blackout-screens                      same as: on all
+#   blackout-screens on|off|toggle [all|<index>|<connector>|current]
+#   blackout-screens status
+#
+# <index> is the GNOME monitor index shown by `status`; <connector> is e.g.
+# HDMI-1, eDP-1, DVI-I-1; `current` is the monitor under the pointer.
+set -euo pipefail
+
+DEST=org.gnome.Shell
+OBJ=/org/gnome/Shell/Extensions/BlackoutScreen
+IFACE=org.gnome.Shell.Extensions.BlackoutScreen
+
+usage() {
+    sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+    exit "${1:-2}"
+}
+
+call() {
+    local method=$1; shift
+    gdbus call --session --dest "$DEST" --object-path "$OBJ" \
+        --method "$IFACE.$method" "$@"
+}
+
+case "${1:-}" in -h|--help|help) usage 0 ;; esac
+
+# Fail clearly when the extension running in the shell predates the D-Bus API.
+if ! gdbus introspect --session --dest "$DEST" --object-path "$OBJ" 2>/dev/null \
+        | grep -q "interface $IFACE"; then
+    echo "blackout-screens: the Blackout Screen D-Bus API is not live in GNOME Shell yet." >&2
+    echo "It goes live after the next logout/login (extensions do not hot-reload here)." >&2
+    exit 3
+fi
+
+# Status as lines: index<TAB>connector<TAB>name<TAB>x,y<TAB>WxH<TAB>black|lit
+status_lines() {
+    call Status | python3 -c '
+import ast, re, sys
+raw = sys.stdin.read().strip()
+# gdbus prints a GVariant tuple; booleans are lowercase there.
+raw = re.sub(r"\btrue\b", "True", re.sub(r"\bfalse\b", "False", raw))
+(rows,) = ast.literal_eval(raw)
+for idx, conn, name, x, y, w, h, black in rows:
+    state = "black" if black else "lit"
+    print("\t".join([str(idx), conn or "?", name or "?", f"{x},{y}", f"{w}x{h}", state]))
+'
+}
+
+action=${1:-on}
+target=${2:-all}
+
+case "$action" in
+    status)
+        status_lines | column -t -s $'\t'
+        exit 0 ;;
+    on|off|toggle) ;;
+    *) usage ;;
+esac
+
+if [ "$target" = all ]; then
+    case "$action" in
+        on)  call AllOn  >/dev/null ;;
+        off) call AllOff >/dev/null ;;
+        toggle)
+            # Any monitor lit -> black them all; all black -> restore them all.
+            if status_lines | awk -F'\t' '$6 == "lit" {found=1} END {exit !found}'; then
+                call AllOn >/dev/null
+            else
+                call AllOff >/dev/null
+            fi ;;
+    esac
+    status_lines | column -t -s $'\t'
+    exit 0
+fi
+
+if [ "$target" = current ]; then
+    idx=-1
+elif [[ "$target" =~ ^[0-9]+$ ]]; then
+    idx=$target
+else
+    idx=$(status_lines | awk -F'\t' -v c="$target" \
+        '{ n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] == c) { print $1; exit } }')
+    if [ -z "$idx" ]; then
+        echo "blackout-screens: no monitor with connector '$target'. Known:" >&2
+        status_lines | column -t -s $'\t' >&2
+        exit 2
+    fi
+fi
+
+case "$action" in
+    on)     method=On ;;
+    off)    method=Off ;;
+    toggle) method=Toggle ;;
+esac
+call "$method" -- "$idx" >/dev/null
+status_lines | column -t -s $'\t'

@@ -27,9 +27,47 @@ function screenDark(args) {
     }
 }
 
+// Session D-Bus API so code can do exactly what Super+B does, on any monitor,
+// without a key press. Exported on the shell's own bus name:
+//   gdbus call --session --dest org.gnome.Shell \
+//     --object-path /org/gnome/Shell/Extensions/BlackoutScreen \
+//     --method org.gnome.Shell.Extensions.BlackoutScreen.On 1
+// The CLI wrapper is ~/.local/bin/blackout-screens. An index of -1 means the
+// monitor under the pointer (what the keybinding acts on). On/Off/Toggle
+// return whether that monitor is black afterwards; AllOn/AllOff return how
+// many monitors changed. Status rows: index, connector(s), display name,
+// x, y, width, height, black.
+const DBUS_PATH = '/org/gnome/Shell/Extensions/BlackoutScreen';
+const DBUS_IFACE = `
+<node>
+  <interface name="org.gnome.Shell.Extensions.BlackoutScreen">
+    <method name="On">
+      <arg type="i" direction="in" name="index"/>
+      <arg type="b" direction="out" name="black"/>
+    </method>
+    <method name="Off">
+      <arg type="i" direction="in" name="index"/>
+      <arg type="b" direction="out" name="black"/>
+    </method>
+    <method name="Toggle">
+      <arg type="i" direction="in" name="index"/>
+      <arg type="b" direction="out" name="black"/>
+    </method>
+    <method name="AllOn">
+      <arg type="i" direction="out" name="changed"/>
+    </method>
+    <method name="AllOff">
+      <arg type="i" direction="out" name="changed"/>
+    </method>
+    <method name="Status">
+      <arg type="a(issiiiib)" direction="out" name="monitors"/>
+    </method>
+  </interface>
+</node>`;
+
 // Toggle an opaque black overlay over the monitor the pointer is currently on.
 // On Wayland (GNOME/Mutter) a normal app cannot pin itself on top of a chosen
-// output, so the blackout is drawn as a Shell overlay actor — the same
+// output, so the blackout is drawn as a Shell overlay actor, the same
 // technique used by the DisplayLink Night Light extension.
 export default class BlackoutScreen extends Extension {
     enable() {
@@ -37,7 +75,7 @@ export default class BlackoutScreen extends Extension {
         this._overlays = new Map(); // monitor index -> St.Widget
         this._unredirectDisabled = false;
 
-        // If the monitor layout changes, indices become invalid — drop every
+        // If the monitor layout changes, indices become invalid: drop every
         // overlay so we never leave an orphan covering the wrong output.
         this._monitorsChangedId =
             Main.layoutManager.connect('monitors-changed', () => this._clearAll());
@@ -56,9 +94,28 @@ export default class BlackoutScreen extends Extension {
             Meta.KeyBindingFlags.NONE,
             Shell.ActionMode.ALL,
             () => this._toggle());
+
+        // Wrapped in a try so a bus that refuses the export can never stop the
+        // keybinding itself from working.
+        try {
+            this._dbus = Gio.DBusExportedObject.wrapJSObject(DBUS_IFACE, this);
+            this._dbus.export(Gio.DBus.session, DBUS_PATH);
+        } catch (e) {
+            logError(e, 'Blackout Screen: could not export the D-Bus interface');
+            this._dbus = null;
+        }
     }
 
     disable() {
+        if (this._dbus) {
+            try {
+                this._dbus.unexport();
+            } catch (e) {
+                logError(e, 'Blackout Screen: D-Bus unexport failed');
+            }
+            this._dbus = null;
+        }
+
         Main.wm.removeKeybinding('toggle-blackout');
 
         if (this._monitorsChangedId) {
@@ -120,31 +177,27 @@ export default class BlackoutScreen extends Extension {
         this._unredirectDisabled = wanted;
     }
 
-    _toggle() {
-        // Monitor under the pointer == "the screen you're on".
-        const idx = global.display.get_current_monitor();
-        if (idx < 0)
-            return;
+    // A live blackout is an overlay that is still parented. An overlay that
+    // lost its parent is a stale bookkeeping entry, not a blackout.
+    _isBlack(idx) {
+        const overlay = this._overlays.get(idx);
+        return Boolean(overlay && overlay.get_parent());
+    }
 
-        // Already blacked out? Restore it. An overlay that lost its parent is a
-        // stale bookkeeping entry, not a live blackout: drop it and fall through
-        // to build a new one, so a press never turns into a silent no-op.
+    // Black out monitor idx. Returns true if it changed something.
+    _blackout(idx) {
         const existing = this._overlays.get(idx);
         if (existing) {
+            if (existing.get_parent())
+                return false; // already black
+            // Stale entry: drop it and build a fresh overlay, so a request
+            // never turns into a silent no-op.
             this._overlays.delete(idx);
-            if (existing.get_parent()) {
-                existing.destroy();
-                const m = Main.layoutManager.monitors[idx];
-                if (m)
-                    screenDark(['--at', `${m.x},${m.y}`, 'off']);
-                this._syncUnredirect();
-                return;
-            }
         }
 
         const monitor = Main.layoutManager.monitors[idx];
         if (!monitor)
-            return;
+            return false;
 
         const overlay = new St.Widget({
             style: 'background-color: #000000;',
@@ -170,6 +223,40 @@ export default class BlackoutScreen extends Extension {
         this._overlays.set(idx, overlay);
         screenDark(['--at', `${monitor.x},${monitor.y}`, 'on']);
         this._syncUnredirect();
+        return true;
+    }
+
+    // Restore monitor idx. Returns true if it changed something.
+    _restore(idx) {
+        const existing = this._overlays.get(idx);
+        if (!existing)
+            return false;
+
+        this._overlays.delete(idx);
+        if (!existing.get_parent()) {
+            // Stale entry: nothing was visible, just forget it.
+            this._syncUnredirect();
+            return false;
+        }
+
+        existing.destroy();
+        const m = Main.layoutManager.monitors[idx];
+        if (m)
+            screenDark(['--at', `${m.x},${m.y}`, 'off']);
+        this._syncUnredirect();
+        return true;
+    }
+
+    _toggle() {
+        // Monitor under the pointer == "the screen you're on".
+        const idx = global.display.get_current_monitor();
+        if (idx < 0)
+            return;
+
+        if (this._isBlack(idx))
+            this._restore(idx);
+        else
+            this._blackout(idx);
     }
 
     _clearAll() {
@@ -182,5 +269,99 @@ export default class BlackoutScreen extends Extension {
         if (had)
             screenDark(['restore-all']);
         this._syncUnredirect();
+    }
+
+    // -1 means the monitor under the pointer. Throws (a D-Bus error for the
+    // caller) on an index that does not exist.
+    _resolveIndex(idx) {
+        if (idx === -1)
+            idx = global.display.get_current_monitor();
+        if (!Number.isInteger(idx) || idx < 0 || idx >= Main.layoutManager.monitors.length)
+            throw new Error(`no monitor with index ${idx} (have ${Main.layoutManager.monitors.length})`);
+        return idx;
+    }
+
+    // monitor index -> {connectors: [...], names: [...]}, best effort: any
+    // API that is missing on this Mutter just leaves the fields empty.
+    _monitorInfo() {
+        const info = new Map();
+        try {
+            const mm = global.backend.get_monitor_manager();
+            for (const lm of mm.get_logical_monitors?.() ?? []) {
+                for (const mon of lm.get_monitors?.() ?? []) {
+                    const connector = mon.get_connector?.() ?? '';
+                    if (!connector)
+                        continue;
+                    const idx = mm.get_monitor_for_connector(connector);
+                    if (idx < 0)
+                        continue;
+                    if (!info.has(idx))
+                        info.set(idx, {connectors: [], names: []});
+                    const entry = info.get(idx);
+                    entry.connectors.push(connector);
+                    const name = mon.get_display_name?.() ?? '';
+                    if (name)
+                        entry.names.push(name);
+                }
+            }
+        } catch (e) {
+            logError(e, 'Blackout Screen: could not read monitor connectors');
+        }
+        return info;
+    }
+
+    // ---- D-Bus methods ----
+
+    On(idx) {
+        idx = this._resolveIndex(idx);
+        this._blackout(idx);
+        return this._isBlack(idx);
+    }
+
+    Off(idx) {
+        idx = this._resolveIndex(idx);
+        this._restore(idx);
+        return this._isBlack(idx);
+    }
+
+    Toggle(idx) {
+        idx = this._resolveIndex(idx);
+        if (this._isBlack(idx))
+            this._restore(idx);
+        else
+            this._blackout(idx);
+        return this._isBlack(idx);
+    }
+
+    AllOn() {
+        let changed = 0;
+        for (const m of Main.layoutManager.monitors) {
+            if (this._blackout(m.index))
+                changed++;
+        }
+        return changed;
+    }
+
+    AllOff() {
+        let changed = 0;
+        for (const idx of [...this._overlays.keys()]) {
+            if (this._restore(idx))
+                changed++;
+        }
+        return changed;
+    }
+
+    Status() {
+        const info = this._monitorInfo();
+        return Main.layoutManager.monitors.map(m => {
+            const i = info.get(m.index) ?? {connectors: [], names: []};
+            return [
+                m.index,
+                i.connectors.join(','),
+                i.names.join(','),
+                m.x, m.y, m.width, m.height,
+                this._isBlack(m.index),
+            ];
+        });
     }
 }
