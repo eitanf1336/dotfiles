@@ -33,19 +33,26 @@ LOG=$STATE/$P.log
 set -a; . "$CONF/$P.env"; set +a
 export RESTIC_REPOSITORY RESTIC_PASSWORD_FILE RESTIC_CACHE_DIR
 [ -n "${RESTIC_CACHE_DIR:-}" ] && mkdir -p "$RESTIC_CACHE_DIR"
-RO=(-o "rclone.program=${RCLONE_PROGRAM:-rclone}" --pack-size "${PACK_SIZE:-64}")
+# Drive throttles hard on rclone's shared client ID (rateLimitExceeded -> restic sees a 500 and dies),
+# so pace requests and let rclone retry longer instead of failing the whole run (4 Dec 2026).
+RCLONE_ARGS=${RCLONE_ARGS:-serve restic --stdio --b2-hard-delete --drive-pacer-min-sleep=200ms --drive-pacer-burst=20 --tpslimit=4 --low-level-retries=30 --retries-sleep=30s}
+RO=(-o "rclone.program=${RCLONE_PROGRAM:-rclone}" -o "rclone.args=$RCLONE_ARGS" --pack-size "${PACK_SIZE:-64}")
 [ -n "${LIMIT_UPLOAD:-}" ] && RO+=(--limit-upload "$LIMIT_UPLOAD")
 R() { restic "${RO[@]}" "$@"; }
 log() { printf '[%s] %s\n' "$(date '+%F %T')" "$*" | tee -a "$LOG"; }
 
-alert() {   # one visible signal per failure: popup + server screen word (expires after 26 h)
-  local msg="$P backup: $1"
+alert() {   # one visible signal per failure STREAK: popup at most once a day + server screen word (expires after 26 h)
+  local msg="$P backup: $1" since
   log "ALERT $msg"
-  command -v notify-send >/dev/null && notify-send -u critical "Backup failed" "$msg (log: $LOG)" 2>/dev/null
+  since=$(cut -d' ' -f1 "$STATE/$P.notified" 2>/dev/null || echo 0)
+  if [ $(( $(date +%s) - since )) -ge 86400 ]; then
+    command -v notify-send >/dev/null && notify-send -u critical "Backup failed" "$msg (log: $LOG). Retrying hourly, quiet for 24 h." 2>/dev/null
+    date +%s > "$STATE/$P.notified"
+  fi
   command -v server-now >/dev/null && server-now "backup-$P" failed "$msg" --ttl 26h >/dev/null 2>&1
   echo "$(date +%s) $msg" > "$STATE/$P.failed"
 }
-ok() { rm -f "$STATE/$P.failed"; command -v server-now >/dev/null && server-now "backup-$P" --clear >/dev/null 2>&1; true; }
+ok() { rm -f "$STATE/$P.failed" "$STATE/$P.notified"; command -v server-now >/dev/null && server-now "backup-$P" --clear >/dev/null 2>&1; true; }
 
 lock() { exec 9>"$STATE/$P.lock"; flock -n 9 || { log "another home-backup is running; skipped"; exit 0; }; }
 
@@ -78,6 +85,10 @@ case "$cmd" in
       alert "restic backup exited $rc: $(printf '%s\n' "$out" | tail -1)"
       # Don't forget it: retry in 1h, and again after that, until a run succeeds.
       # (restic keeps every chunk already uploaded, so a retry resumes, not restarts.)
+      # Exactly one pending retry: cancel any other chain (the daily timer used to start a second one)
+      # and clear the dead transient units so they don't pile up as failed.
+      systemctl --user stop 'home-backup-retry-*.timer' >/dev/null 2>&1
+      systemctl --user reset-failed 'home-backup-retry-*' >/dev/null 2>&1
       command -v systemd-run >/dev/null && systemd-run --user --on-active=1h --unit="home-backup-retry-$(date +%s)" \
         --property=TimeoutStartSec=infinity "$HOME/.local/bin/home-backup" run >/dev/null 2>&1 \
         && log "retry scheduled in 1h (transient unit home-backup-retry-*)"
