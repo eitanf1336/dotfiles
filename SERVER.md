@@ -38,7 +38,7 @@ Eitan has two Linux machines on one Tailscale network:
   `dash` on the laptop is a wrapper that runs on the server (spools offline). Devstats, Cloudflare token and
   Ko-fi/credential files are pushed hourly from the laptop by `dashboard-laptop-push.timer`.
 - WhatsApp: `whatsapp-bridge` (127.0.0.1:8080), `claude-whatsapp` (My Claude bot), `claude-whatsapp-monitor`,
-  `whatclaude` (:8090), doctor/assist timers, `surf-report.timer`, `ai-detect-*` timers.
+  `whatclaude` (:8090), doctor/assist timers, `surf-report.timer`, `facing-report-check.timer` (SurfStatus readers' "wrong direction?" reports, verdict to the Surf Status group), `ai-detect-*` timers.
   The laptop has a READ-ONLY mirror of messages.db (`wa-mirror.timer`, ~30 s lag) and a guard file
   `~/.config/whatsapp-claude/REMOTE` that stops any laptop bridge from starting. Never start a bridge on the laptop.
 - PolyArena daily: `polyarena-daily.timer` runs `bin/arena-daily` at 05:00 (first run: one-off polyarena-daily-once.timer, 26 Sep 11:00) (live bots first, sleeps through the Claude limit and
