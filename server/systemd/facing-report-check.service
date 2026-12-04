@@ -1,0 +1,10 @@
+[Unit]
+Description=SurfStatus: check readers' beach-direction reports and post a verdict to the Surf Status WhatsApp group
+After=network-online.target whatsapp-bridge.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 %h/code/MyProjects/SurfStatus/scripts/facing-report-check.py
+TimeoutStartSec=20min
