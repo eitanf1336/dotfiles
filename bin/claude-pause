@@ -64,7 +64,55 @@ PAUSED_FILE = os.path.join(STATE_DIR, "paused.json")
 RUN_FILE = os.path.join(STATE_DIR, "run.json")
 LOG_DIR = os.path.join(STATE_DIR, "logs")
 PROJECTS = os.path.join(HOME, ".claude/projects")
-CLAUDE = os.environ.get("CLAUDE_BIN", "claude")
+
+
+def _claude_version(path):
+    """(2, 1, 337) for a claude binary, or () when it cannot be told. The
+    native installer's symlink names the version, so that one costs nothing."""
+    real = os.path.realpath(path)
+    m = re.search(r"/versions/(\d+(?:\.\d+)+)$", real)
+    if not m:
+        try:
+            out = subprocess.run([path, "--version"], capture_output=True,
+                                 text=True, timeout=10).stdout
+        except (OSError, subprocess.SubprocessError):
+            return ()
+        m = re.match(r"\s*(\d+(?:\.\d+)+)", out or "")
+    return tuple(int(x) for x in m.group(1).split(".")) if m else ()
+
+
+def resolve_claude():
+    """The claude binary to run, whatever PATH says.
+
+    Two are installed: the native one in ~/.local/bin (kept current) and an old
+    npm one in /usr/local/bin. Over ssh PATH has no ~/.local/bin, so a bare
+    `claude` picked 2.1.191, which "does not support this model" and finds "No
+    conversation found with session ID" (2026-12-07). So: the newest of every
+    candidate, ~/.local/bin/claude winning a tie. CLAUDE_BIN still overrides,
+    but only as an absolute path."""
+    env = os.environ.get("CLAUDE_BIN")
+    if env and os.path.isabs(env) and os.access(env, os.X_OK):
+        return env
+    cands = [os.path.join(HOME, ".local/bin/claude")]
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if d:
+            cands.append(os.path.join(d, "claude"))
+    cands.append("/usr/local/bin/claude")
+    best, best_v, seen = None, None, set()
+    for c in cands:
+        if not (os.path.isfile(c) and os.access(c, os.X_OK)):
+            continue
+        real = os.path.realpath(c)
+        if real in seen:
+            continue
+        seen.add(real)
+        v = _claude_version(c)
+        if best is None or v > best_v:        # strict: the earlier one wins ties
+            best, best_v = c, v
+    return best or "claude"
+
+
+CLAUDE = resolve_claude()
 
 # What we say to a session we are picking back up. The last sentence matters:
 # without it, a session that had actually finished burns a whole turn

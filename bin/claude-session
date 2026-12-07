@@ -37,6 +37,10 @@ tiler puts a column meant for a missing monitor on the last one that exists.
 shuts down, so the file on disk is never more than a minute stale. `restore`
 runs from ~/.config/autostart at login.
 
+After `claude-reboot` the login restore uses that command's own snapshot
+(reboot/snapshot.json, taken before it stopped anything) instead of
+session.json, and first carries the stopped chats on. See claude-reboot.
+
 How a chat is restored: `claude-c --open <id>` boots the board straight into
 that chat, taking the board's normal Enter path, so an agent that is still
 live gets attached to, and one that has settled gets resumed. Same thing you
@@ -66,7 +70,9 @@ and stores monitor + column in the snapshot itself.
 import ast
 import json
 import os
+import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -124,6 +130,9 @@ def _descendants(pid):
     return seen
 
 
+_ATTACH_RE = re.compile(r"\battach\s+'?([0-9a-f][0-9a-f-]{7,})")
+
+
 def _same_chat(a, b):
     """Ids show up both short (8 hex) and as full uuids."""
     return bool(a and b) and (a.startswith(b) or b.startswith(a))
@@ -152,13 +161,16 @@ def open_boards():
                     and ka[1] in ("attach", "--resume")):
                 chat = {"id": ka[2], "cwd": _cwd(kid)}
                 break
-            # A server chat: `ssh -t <host> "<env>claude attach <short>"`.
-            # These were never saved, so they vanished on every restore.
-            if ka and ka[0].rsplit("/", 1)[-1] == "ssh":
-                words = " ".join(ka[1:]).split()
-                if "attach" in words and words.index("attach") + 1 < len(words):
-                    chat = {"id": words[words.index("attach") + 1],
-                            "cwd": _cwd(kid)}
+            # A server chat: `ssh -t <host> "<env>claude attach <short>"`, or
+            # the same over mosh (`mosh-client ... sh -c "pkill -f '^claude
+            # attach <short>$'; ...; claude attach <short>"`). These were never
+            # saved, so they vanished on every restore; the mosh ones still did
+            # until 2026-12-07 and came back as empty boards.
+            if ka and ka[0].rsplit("/", 1)[-1] in ("ssh", "mosh", "mosh-client"):
+                m = _ATTACH_RE.search(" ".join(ka[1:]))
+                if m:
+                    chat = {"id": m.group(1), "cwd": _cwd(kid),
+                            "remote": True}
                     break
         opening = None
         if "--open" in a[2:]:
@@ -287,12 +299,19 @@ def snapshot():
     seen = set()
     for b in open_boards():
         chat = b["chat"]
+        if not chat and b["opening"]:
+            # A board started as `--open <id>` with no claude below it: still
+            # starting, sitting on the "held by a headless run" prompt, or back
+            # on the list because the chat was stopped under it (claude-pause
+            # does exactly that). These used to be dropped from the snapshot
+            # altogether, so the window was simply lost on the next restore
+            # (2026-12-07). The chat it was opened for is the best guess.
+            chat = {"id": b["opening"], "cwd": None}
         if not chat:
-            if not b["opening"]:
-                # A board sitting on the list, nothing open in it. Still a
-                # terminal you had open, so it comes back as a board.
-                boards.append({"board": True, "cwd": b["cwd"],
-                               "project": b["project"]})
+            # A board sitting on the list, nothing open in it. Still a
+            # terminal you had open, so it comes back as a board.
+            boards.append({"board": True, "cwd": b["cwd"],
+                           "project": b["project"]})
             continue
         if chat["id"] in seen:
             # The same conversation can be open in two boards at once (easy to
@@ -304,6 +323,7 @@ def snapshot():
             "chat": chat["id"],
             "cwd": chat["cwd"] or b["cwd"],
             "project": b["project"],
+            **({"remote": True} if chat.get("remote") else {}),
         })
 
     # Where each chat sits, taken live from the tiler while the session is
@@ -311,6 +331,8 @@ def snapshot():
     # a chat keeps the spot the previous snapshot recorded for it.
     layout = live_layout() if entries else None
     spots = match_columns(layout, [e["chat"] for e in entries]) if layout else {}
+    if layout:
+        fill_unmatched(entries, spots, layout, history_spots())
     before = {e.get("chat"): e for e in (_previous_session().get("chats") or [])}
     for e in entries:
         spot = spots.get(e["chat"])
@@ -322,6 +344,59 @@ def snapshot():
             e.update(spot)
 
     return {"saved": time.time(), "chats": entries, "boards": boards}
+
+
+def history_spots():
+    """Chat id -> the newest spot any earlier snapshot recorded for it."""
+    spots = {}
+    try:
+        files = sorted(HISTORY.glob("*.json"), reverse=True)
+    except OSError:
+        files = []
+    for f in [SESSION] + files:
+        try:
+            d = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        for e in d.get("chats") or []:
+            if e.get("chat") and e.get("monitor") is not None \
+                    and e["chat"] not in spots:
+                spots[e["chat"]] = {"monitor": e["monitor"],
+                                    "column": e.get("column")}
+    return spots
+
+
+def fill_unmatched(entries, spots, layout, known):
+    """Place the chats whose column title says nothing (2026-12-07).
+
+    A board back on its list, or stuck before its chat opened, titles its
+    terminal "/bin/bash", and a server chat over mosh shows the server's chat
+    name, which no local job file knows. Such a chat keeps the spot an earlier
+    snapshot gave it, as long as that column still exists and no identified
+    chat sits in it; a lone server chat takes a lone "[mosh]" column. Changes
+    `spots` in place."""
+    mons = {str(k): list(v) for k, v in (layout.get("monitors") or {}).items()}
+    taken = {(s["monitor"], s["column"]) for s in spots.values()}
+    for e in entries:
+        cid = e["chat"]
+        if cid in spots:
+            continue
+        old = next((v for k, v in known.items() if _same_chat(cid, k)), None)
+        if not old or old.get("column") is None:
+            continue
+        key = (int(old["monitor"]), int(old["column"]))
+        cols = mons.get(str(key[0])) or []
+        if key in taken or key[1] >= len(cols):
+            continue
+        spots[cid] = {"monitor": key[0], "column": key[1]}
+        taken.add(key)
+    remote = [e["chat"] for e in entries
+              if e.get("remote") and e["chat"] not in spots]
+    mosh = [(int(m), c) for m, cols in mons.items()
+            for c, t in enumerate(cols)
+            if str(t).startswith("[mosh]") and (int(m), c) not in taken]
+    if len(remote) == 1 and len(mosh) == 1:
+        spots[remote[0]] = {"monitor": mosh[0][0], "column": mosh[0][1]}
 
 
 def save():
@@ -383,6 +458,153 @@ def last_pre_boot_session():
         return d if d.get("chats") else None
     except (OSError, ValueError):
         return None
+
+
+# ------------------------------------------------- claude-reboot hand-over
+#
+# `claude-reboot` photographs the desktop BEFORE it stops the working agents
+# (stopping one drops its board back to the list, and the minute timer then
+# records that poorer desktop: 2026-12-07 came back as 2 chats + 5 empty
+# boards instead of 6 chats + 2 boards). It writes the photo to
+# reboot/snapshot.json and arms reboot/pending.json. Nothing else in this
+# file writes under reboot/, so the timer and the ExecStop save cannot touch
+# it. At login, restore claims a fresh marker (renamed to last.json, so it is
+# used once), lets claude-reboot carry the stopped chats on, then reopens the
+# windows from that photo instead of session.json.
+
+REBOOT_DIR = STATE / "reboot"
+REBOOT_SNAPSHOT = REBOOT_DIR / "snapshot.json"
+REBOOT_PENDING = REBOOT_DIR / "pending.json"
+REBOOT_LAST = REBOOT_DIR / "last.json"
+# The reboot must follow the marker within this long. It is measured from the
+# marker to the BOOT, not to the login, so sitting at the login screen for an
+# hour does not throw the restore away.
+REBOOT_WINDOW = 30 * 60
+REBOOT_MAX_AGE = 7 * 86400      # a marker never claimed in a week is junk
+NOTIFY = True                   # claude-reboot --status sends one combined one
+
+
+def boot_id():
+    return _read(Path("/proc/sys/kernel/random/boot_id")).strip()
+
+
+def _load_json(path):
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def _write_json(path, payload):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2))
+    tmp.replace(path)
+
+
+def reboot_verdict(marker, now_boot, booted_at, now=None):
+    """What a claude-reboot marker means at this login. Pure, for testing.
+
+      'none'       no marker
+      'same-boot'  written during this boot: the reboot has not happened yet
+      'fresh'      written shortly before this boot: restore from it
+      'stale'      anything else (too old, or the boot came long after it)"""
+    if not marker:
+        return "none"
+    now = time.time() if now is None else now
+    created = float(marker.get("created") or 0)
+    if marker.get("boot_id") and marker.get("boot_id") == now_boot:
+        return "same-boot"
+    if not created or now - created > REBOOT_MAX_AGE:
+        return "stale"
+    # A minute of slack for the clock settling at boot.
+    if created > booted_at + 60 or booted_at - created > REBOOT_WINDOW:
+        return "stale"
+    return "fresh"
+
+
+def claim_reboot():
+    """(marker, snapshot) when this login follows a claude-reboot, else None.
+    Claiming renames pending.json to last.json first thing, so a second login
+    (or a crash half way through) can never carry the same chats on twice."""
+    marker = _load_json(REBOOT_PENDING)
+    verdict = reboot_verdict(marker, boot_id(), boot_time())
+    if verdict in ("none", "same-boot"):
+        return None
+    if verdict != "fresh":
+        _log(f"ignoring a {verdict} claude-reboot marker")
+        _write_json(REBOOT_LAST, {**marker, "ignored": verdict,
+                                  "claimed": time.time(),
+                                  "claimed_boot_id": boot_id()})
+        REBOOT_PENDING.unlink(missing_ok=True)
+        return None
+    snap = _load_json(marker.get("snapshot") or REBOOT_SNAPSHOT)
+    marker.update(claimed=time.time(), claimed_boot_id=boot_id())
+    _write_json(REBOOT_LAST, marker)
+    REBOOT_PENDING.unlink(missing_ok=True)
+    if not snap:
+        _log("claude-reboot marker has no snapshot; using the usual one")
+    return marker, snap
+
+
+def _reboot_tool():
+    exe = Path(os.path.realpath(__file__)).with_name("claude-reboot")
+    return str(exe) if exe.exists() else None
+
+
+def _run_logged(argv, timeout, scope=None):
+    """Run a helper and copy its output to the journal. Output goes through a
+    FILE, not a pipe: a `claude --bg` below it may start Claude's daemon, which
+    inherits stdout and would hold a pipe open until the timeout. With `scope`,
+    the helper runs in a systemd scope of its own, so a daemon it starts does
+    not live (and die) in this autostart's scope."""
+    import tempfile
+    if scope and shutil.which("systemd-run"):
+        argv = ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+                "--slice=session.slice",
+                f"--unit={scope}-{int(time.time() * 1000)}", "--", *argv]
+    try:
+        with tempfile.TemporaryFile("w+") as f:
+            r = subprocess.run(argv, stdout=f, stderr=subprocess.STDOUT,
+                               stdin=subprocess.DEVNULL, timeout=timeout)
+            f.seek(0)
+            for line in f.read().splitlines():
+                _log("  " + line)
+        return r.returncode
+    except (OSError, subprocess.SubprocessError) as e:
+        _log(f"  {' '.join(argv[-2:])} failed: {e}")
+        return 1
+
+
+def restore_at_login():
+    """What the autostart runs. After a claude-reboot: carry the stopped
+    chats on as background agents FIRST, then open the windows, so each
+    window attaches to an agent that is already working again (see
+    claude-reboot for why that order). Otherwise the usual restore."""
+    global NOTIFY
+    NOTIFY = True
+    try:
+        claimed = claim_reboot()
+    except Exception as e:                     # never lose the normal restore
+        _log(f"claude-reboot hand-over failed: {e}")
+        claimed = None
+    if not claimed:
+        return restore()
+    marker, snap = claimed
+    tool = _reboot_tool()
+    n = len(marker.get("carry_on") or [])
+    _log(f"after claude-reboot: {len((snap or {}).get('chats') or [])} chats, "
+         f"{len((snap or {}).get('boards') or [])} boards, {n} to carry on")
+    if tool and n:
+        _run_logged([tool, "--carry-on"], 300, scope="claude-reboot-carry-on")
+    NOTIFY = False
+    rc = restore(snap) if snap else restore()
+    if tool:
+        _run_logged([tool, "--status", "--login"], 180)
+    else:
+        NOTIFY = True
+    return rc
 
 
 # ---------------------------------------------------------------- restore
@@ -668,8 +890,9 @@ def _restore_chats(data):
     if missing:
         ids = " ".join(e["chat"] for e in missing)
         _log(f"still missing: {ids}")
-        _notify(f"Restored {len(up)} of {len(chats)} Claude chats",
-                f"Did not come back: {ids}\nRun `claude-session restore` to try again.")
+        if NOTIFY:
+            _notify(f"Restored {len(up)} of {len(chats)} Claude chats",
+                    f"Did not come back: {ids}\nRun `claude-session restore` to try again.")
         return 1
     return 0
 
@@ -677,6 +900,15 @@ def _restore_chats(data):
 # ------------------------------------------------------------------- list
 
 def show():
+    marker = _load_json(REBOOT_PENDING)
+    if marker:
+        v = reboot_verdict(marker, boot_id(), boot_time())
+        print(f"claude-reboot marker: {v} (`claude-reboot --status` for more)")
+        if v == "fresh":
+            data = _load_json(REBOOT_SNAPSHOT) or {}
+            print(f"  login will restore the claude-reboot snapshot: "
+                  f"{len(data.get('chats') or [])} chats, "
+                  f"{len(data.get('boards') or [])} boards")
     data = last_pre_boot_session()
     if not data:
         print("no saved session")
@@ -882,7 +1114,7 @@ def main():
         print(f"saved {len(entries)} open chats ({placed} placed) -> {SESSION}")
         return 0
     if cmd == "restore":
-        return restore()
+        return restore_at_login()
     if cmd in ("list", "show", "status"):
         return show()
     print(__doc__.strip())

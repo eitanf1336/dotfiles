@@ -1,0 +1,651 @@
+#!/usr/bin/env python3
+"""claude-reboot: restart the laptop and come back to the same Claude chats,
+in the same places, with the ones that were working still working.
+
+  claude-reboot              do it (works from a local terminal and over ssh)
+  claude-reboot --dry-run    print what would be saved, stopped, carried on and
+                             reopened, and how it would reboot; change nothing
+  claude-reboot --status     after login: what came back and what did not; a
+                             desktop notification lists anything missing
+  claude-reboot --undo       the reboot never happened: carry the stopped
+                             chats on right now and drop the marker
+  claude-reboot --carry-on   (login only; run by `claude-session restore`)
+
+What it does, in order:
+  1. Checks it can reboot at all (the GNOME session answers on its D-Bus) and
+     finds the real claude binary, before touching anything.
+  2. Photographs the desktop with claude-session's own snapshot: every chat
+     window with its screen and column, and every board with no chat open.
+     Saved to ~/.claude/chats-session/reboot/snapshot.json, a file the minute
+     timer and the logout save never write. It has to come FIRST: stopping an
+     agent drops its window back to the board list, and on 2026-12-07 the next
+     timer save recorded that, so login brought back 2 chats + 5 empty boards
+     instead of 6 chats + 2 boards.
+  3. Lists the Claudes that are working: background agents that are working,
+     interactive chats in the middle of a turn, and claude-resume's own
+     headless carry-on runs. Never the chat that runs this command, and never
+     another tool's headless `-p` run (WhatsApp bots and such: running one of
+     those twice could send a message twice).
+  4. Arms the marker reboot/pending.json (time, boot id, that list). The list
+     lives only there. claude-pause's paused.json, which quota-watcher also
+     uses, is never read or written: nothing stale is resumed by a reboot and
+     nothing of quota-watcher's is lost.
+  5. Stops the working background agents with `claude stop` (a clean end; the
+     reboot would kill them anyway). The others simply end with the reboot.
+  6. Reboots through the GNOME session, `gnome-session-quit --reboot
+     --no-prompt` on the session bus (`systemctl reboot` wants interactive
+     authentication over ssh). If the desktop is still up 4 minutes later,
+     something blocked it: it undoes itself (--undo) and says so.
+
+At login (autostart runs `claude-session restore`):
+  7. A marker written at most 30 minutes before this BOOT (not this login, so
+     the login screen can wait as long as it likes) is claimed exactly once:
+     it is renamed to reboot/last.json before anything else happens.
+  8. Carry on: every listed chat is continued with
+     `claude --bg --resume <id> "<carry on>"`, a normal background agent under
+     the same id, launched inside a systemd scope of its own so the autostart
+     scope cannot take Claude's daemon down with it when it ends.
+  9. Windows: claude-session reopens every window from the snapshot. A chat
+     carried on in step 8 is a live agent by then, so its board just attaches.
+ 10. `claude-reboot --status --login` checks all of it and sends one
+     notification: all back, or exactly what is missing.
+
+Why carry on first, and as a background agent rather than `--resume -p`:
+  * A headless `claude --resume <id> -p` run owns the session but has nothing
+    to attach to, so the window bounces back to the board ("running in another
+    terminal") until the run ends, and with CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS
+    =0 that can be hours. A background agent is attachable: the window and the
+    work are the same process. That variable is never set here.
+  * Windows first does not work either: a board that opens a stopped chat
+    resumes it as an idle live agent, and claude has no verb for handing a
+    prompt to a live agent, so it would have to be stopped again under the
+    window it was just opened in.
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime
+from pathlib import Path
+
+HOME = Path.home()
+BIN = Path(os.path.realpath(__file__)).parent
+
+REBOOT_WAIT = 240        # seconds the desktop may stay up after asking
+LIVE_WAIT = 60           # seconds for carried-on agents to show up as live
+LOGIN_SETTLE = 30        # --status --login: seconds to let boards finish opening
+REUSE_WINDOW = 15 * 60   # a second run this soon reuses the first snapshot
+
+# The first words mark the turn, so --status can find it in the transcript.
+TAG = "[claude-reboot]"
+PROMPT = (
+    f"{TAG} The laptop was just restarted with claude-reboot while you were "
+    "working, so your last turn was cut off; it was not finished. Anything you "
+    "had running in the background (builds, servers, sub-agents, monitors, "
+    "renders) died with the restart: check what is still needed and start it "
+    "again. Then pick up exactly where you stopped and finish the task you "
+    "were given. Do not start anything new, do not redo work that is already "
+    "done, and do not reboot the machine or run claude-reboot. If it turns out "
+    "everything was already finished, say so in one line and stop.")
+
+BANNER_RE = re.compile(r"backgrounded\W+([0-9a-f]{8})")
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+TIMEOUT_RE = re.compile(r"time ?out|timed out|NoReply|did not receive a reply",
+                        re.I)
+
+
+def session_env():
+    """Over ssh there is no session bus in the environment; the GNOME session
+    of this user is at the standard address. Needed for the tiler query in the
+    snapshot, for the reboot request and for notifications."""
+    rt = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    os.environ.setdefault("XDG_RUNTIME_DIR", rt)
+    if not os.environ.get("DBUS_SESSION_BUS_ADDRESS") and \
+            os.path.exists(os.path.join(rt, "bus")):
+        os.environ["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={rt}/bus"
+
+
+def _load(name):
+    """claude-session owns the windows and claude-pause knows the agents and
+    transcripts; importing them beats a second copy that drifts."""
+    path = BIN / name
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"),
+                                                  str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+session_env()
+cs = _load("claude-session")
+cp = _load("claude-pause")
+
+
+# ------------------------------------------------------------------ helpers
+
+def _now():
+    return time.time()
+
+
+def _when(epoch):
+    try:
+        return datetime.fromtimestamp(float(epoch)).strftime("%d %b %H:%M:%S")
+    except (TypeError, ValueError, OSError):
+        return "?"
+
+
+def _cmdline(pid):
+    try:
+        raw = Path(f"/proc/{int(pid)}/cmdline").read_bytes().decode("utf8",
+                                                                    "replace")
+    except (OSError, ValueError, TypeError):
+        return []
+    return [a for a in raw.split("\0") if a]
+
+
+def _parent_cmdline(pid):
+    try:
+        stat = Path(f"/proc/{int(pid)}/stat").read_text()
+        ppid = int(stat.rsplit(")", 1)[1].split()[1])
+    except (OSError, ValueError, IndexError, TypeError):
+        return []
+    return _cmdline(ppid)
+
+
+def session_up():
+    """Does the GNOME session answer, and will it reboot?"""
+    try:
+        r = subprocess.run(
+            ["gdbus", "call", "--session", "--dest", "org.gnome.SessionManager",
+             "--object-path", "/org/gnome/SessionManager", "--method",
+             "org.gnome.SessionManager.CanShutdown"],
+            capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    # Older sessions answer (true,), this one (uint32 3,): only a plain
+    # "false" means it will not.
+    return r.returncode == 0 and "false" not in r.stdout
+
+
+def system_stopping():
+    try:
+        r = subprocess.run(["systemctl", "is-system-running"],
+                           capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return r.stdout.strip() == "stopping"
+
+
+def claude_label():
+    v = cp._claude_version(cp.CLAUDE)
+    return f"{cp.CLAUDE} ({'.'.join(map(str, v)) or 'version unknown'})"
+
+
+# ---------------------------------------------------------------- targets
+
+def carry_on_targets(agents, mine, cmdline=_cmdline,
+                     parent_cmdline=_parent_cmdline):
+    """Which sessions this reboot interrupts and must carry on afterwards.
+
+    Returns (targets, skipped). A target's `how` is 'stop' (a working
+    background agent, stopped cleanly with `claude stop`) or 'cut' (it just
+    ends with the reboot). Pure apart from the two process lookups, which the
+    tests replace."""
+    targets, skipped = [], []
+    for a in agents:
+        sid = a.get("sessionId")
+        if not sid:
+            continue
+        name = a.get("name") or ""
+        if cp.is_self(a, mine):
+            skipped.append({"sessionId": sid, "name": name,
+                            "why": "this is the chat running claude-reboot"})
+            continue
+        kind = a.get("kind") or "background"
+        if kind == "background":
+            if not cp.is_working(a):
+                continue        # idle: its window resumes it, nothing to say
+            how = "stop"
+        else:
+            if a.get("status") != "busy" or not cp.alive(a.get("pid")):
+                continue
+            argv = cmdline(a.get("pid"))
+            if "-p" in argv or "--print" in argv:
+                parent = " ".join(parent_cmdline(a.get("pid")))
+                if "claude-pause" not in parent and \
+                        "claude-resume" not in parent:
+                    skipped.append({"sessionId": sid, "name": name,
+                                    "why": "headless -p run of another tool"})
+                    continue
+            how = "cut"
+        targets.append({
+            "sessionId": sid,
+            "short": a.get("id") or sid[:8],
+            "cwd": a.get("cwd") or str(HOME),
+            "name": name,
+            "kind": kind,
+            "how": how,
+        })
+    return targets, skipped
+
+
+# ------------------------------------------------------------ carry on
+
+def _session_cwd(e):
+    path = cp.transcript_path(e["sessionId"])
+    cwd = None
+    if path:
+        cwd, _model = cp.session_meta(cp.tail_records(path))
+    for c in (cwd, e.get("cwd")):
+        if c and os.path.isdir(c):
+            return c
+    return None
+
+
+def bg_launch(cmd, cwd, tag, timeout=90):
+    """Start `claude --bg ...` and return (short id, output).
+
+    Inside a systemd scope of its own: if this is the first `--bg` since the
+    boot, the launcher spawns Claude's daemon, and that daemon must not live in
+    the autostart's scope (which went down at exit and took every restored
+    terminal with it on 2026-09-13). Output goes to a FILE: the daemon inherits
+    it and would hold a pipe open forever (chats.py learned that 2026-10-25)."""
+    scope = []
+    if shutil.which("systemd-run"):
+        scope = ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+                 "--slice=session.slice",
+                 f"--unit=claude-carry-on-{tag}-{int(_now() * 1000)}", "--"]
+    for attempt in ((scope, ) if not scope else (scope, [])):
+        with tempfile.TemporaryFile("w+") as f:
+            try:
+                p = subprocess.Popen(attempt + cmd, cwd=cwd, stdout=f,
+                                     stderr=subprocess.STDOUT,
+                                     stdin=subprocess.DEVNULL,
+                                     start_new_session=True)
+            except OSError as e:
+                out = str(e)
+                continue
+            end = _now() + timeout
+            while True:
+                done = p.poll() is not None
+                f.seek(0)
+                out = ANSI_RE.sub("", f.read())
+                m = BANNER_RE.search(out)
+                if m:
+                    return m.group(1), out
+                if done or _now() > end:
+                    break
+                time.sleep(0.2)
+        # Only a scope that could not be made is retried without one; a
+        # launch that ran and failed is not run twice.
+        if not (attempt and p.returncode not in (0, None)
+                and re.search(r"Failed to (start|create) transient|"
+                              r"Failed to connect to (the )?bus|systemd-run",
+                              out)):
+            return None, out
+    return None, out
+
+
+def _read_last():
+    return cs._load_json(cs.REBOOT_LAST)
+
+
+def carry_on(launch=bg_launch, list_agents=None, wait=LIVE_WAIT):
+    """Continue every chat the claimed marker lists, once each."""
+    list_agents = list_agents or cp.agents
+    m = _read_last()
+    if not m or not m.get("claimed") or m.get("ignored"):
+        print("no claimed claude-reboot marker; nothing to carry on")
+        return 0
+    if m.get("claimed_boot_id") != cs.boot_id():
+        print("the claimed marker belongs to an earlier boot; nothing to do")
+        return 0
+    entries = m.get("carry_on") or []
+    live = {a.get("sessionId"): a for a in list_agents()}
+    launched = []
+    for e in entries:
+        if e.get("carry"):
+            continue                          # once, never twice
+        sid = e["sessionId"]
+        a = live.get(sid)
+        if a and cp.is_live(a):
+            e["carry"] = {"at": _now(), "ok": True,
+                          "note": "already running, left alone"}
+            print(f"  {e['short']}  already running  {e.get('name') or ''}")
+            continue
+        cwd = _session_cwd(e)
+        if not cwd:
+            e["carry"] = {"at": _now(), "ok": False,
+                          "error": "its folder or transcript is gone"}
+            print(f"  {e['short']}  cannot carry on: folder/transcript gone")
+            continue
+        # Mark it BEFORE launching: a crash here must mean "missing" in the
+        # status, never a second launch on the next login.
+        e["carry"] = {"at": _now(), "ok": None, "cwd": cwd}
+        cs._write_json(cs.REBOOT_LAST, m)
+        cmd = [cp.CLAUDE, "--bg", "--resume", sid] \
+            + cp.chat_token_flags(sid) + [PROMPT]
+        short, out = launch(cmd, cwd, sid[:8])
+        tail = " ".join(out.split())[-300:]
+        if short:
+            e["carry"].update(short=short, ok=None)
+            launched.append(e)
+            print(f"  {e['short']}  carrying on as {short}  "
+                  f"{e.get('name') or ''}")
+        else:
+            e["carry"].update(ok=False, error=tail or "no banner")
+            print(f"  {e['short']}  failed to start: {tail[-160:]}")
+        cs._write_json(cs.REBOOT_LAST, m)
+        time.sleep(1)                         # don't stampede the API
+
+    # Wait (bounded) until each launched one shows up live.
+    end = _now() + wait
+    while launched:
+        live = list_agents()
+        for e in list(launched):
+            c = e["carry"]
+            hit = next((a for a in live
+                        if a.get("sessionId") == e["sessionId"]
+                        or (c.get("short") and a.get("id") == c["short"])),
+                       None)
+            if hit and cp.is_live(hit):
+                c.update(ok=True, sessionId=hit.get("sessionId"))
+                launched.remove(e)
+        if not launched or _now() > end:
+            break
+        time.sleep(2)
+    for e in launched:
+        e["carry"].update(ok=False, error="launched but never showed up live")
+    cs._write_json(cs.REBOOT_LAST, m)
+    bad = [e for e in entries if not (e.get("carry") or {}).get("ok")]
+    print(f"carried on {len(entries) - len(bad)}/{len(entries)}")
+    return 1 if bad else 0
+
+
+# ----------------------------------------------------------------- status
+
+def _carried_in_transcript(sid, since):
+    path = cp.transcript_path(sid)
+    if not path:
+        return False
+    for rec in cp.tail_records(path, nbytes=4 << 20):
+        if rec.get("type") != "user" or TAG not in cp.msg_text(rec):
+            continue
+        try:
+            ts = datetime.fromisoformat(rec.get("timestamp", "")).timestamp()
+        except (TypeError, ValueError):
+            continue
+        if ts >= since - 60:
+            return True
+    return False
+
+
+def check(m, snap, boards, agents, in_transcript=_carried_in_transcript):
+    """(rows, missing) for a claimed marker. Pure given its inputs."""
+    rows, missing = [], []
+    attached = {b["chat"]["id"] for b in boards if b.get("chat")}
+    opening = {b["opening"] for b in boards
+               if not b.get("chat") and b.get("opening")}
+    names = cs.job_names()
+    for e in (snap or {}).get("chats") or []:
+        label = f"{e['chat'][:8]} {cs._describe(e, names)}"
+        if cs._is_open(e["chat"], attached):
+            rows.append(f"  back      window  {label}")
+        elif cs._is_open(e["chat"], opening):
+            rows.append(f"  half      window  {label} (board up, chat not open)")
+            missing.append(f"window {label}: board up, chat not open")
+        else:
+            rows.append(f"  MISSING   window  {label}")
+            missing.append(f"window {label}")
+    want = len((snap or {}).get("boards") or [])
+    have = sum(1 for b in boards if not b.get("chat") and not b.get("opening"))
+    if want:
+        rows.append(f"  {'back' if have >= want else 'MISSING':<9} boards  "
+                    f"{min(have, want)}/{want} empty boards")
+        if have < want:
+            missing.append(f"{want - have} empty board(s)")
+    live = {a.get("sessionId"): a for a in agents}
+    for e in m.get("carry_on") or []:
+        c = e.get("carry") or {}
+        sid = c.get("sessionId") or e["sessionId"]
+        a = live.get(sid)
+        label = f"{e['short']} {e.get('name') or ''}".strip()
+        if a and cp.is_live(a):
+            word = "working" if cp.is_working(a) else "idle, its turn is done"
+            rows.append(f"  back      agent   {label} ({word})")
+        elif in_transcript(sid, m.get("claimed") or 0):
+            rows.append(f"  back      agent   {label} (carried on, finished)")
+        else:
+            why = c.get("error") or ("never started" if not c else "not live")
+            rows.append(f"  MISSING   agent   {label} ({why[:80]})")
+            missing.append(f"carry-on {label}")
+    return rows, missing
+
+
+def status(login=False):
+    pend = cs._load_json(cs.REBOOT_PENDING)
+    if pend:
+        v = cs.reboot_verdict(pend, cs.boot_id(), cs.boot_time())
+        if v == "same-boot":
+            print(f"armed at {_when(pend.get('created'))}, the reboot has not "
+                  f"happened yet ({len(pend.get('carry_on') or [])} to carry "
+                  "on). `claude-reboot --undo` if it never will.")
+            return 0
+        print(f"a {v} marker is waiting for the login restore to claim it")
+        return 0
+    m = _read_last()
+    if not m:
+        print("no claude-reboot on record")
+        return 0
+    if m.get("claimed_boot_id") != cs.boot_id():
+        print(f"last claude-reboot was armed {_when(m.get('created'))}, "
+              "before an earlier boot; nothing to check now")
+        return 0
+    if m.get("ignored"):
+        print(f"the claude-reboot marker was {m['ignored']} at login, so the "
+              "usual restore ran instead")
+        return 0
+    snap = cs._load_json(m.get("snapshot") or cs.REBOOT_SNAPSHOT) or {}
+    end = _now() + (LOGIN_SETTLE if login else 0)
+    while True:
+        rows, missing = check(m, snap, cs.open_boards(), cp.agents())
+        if not missing or _now() >= end:
+            break
+        time.sleep(3)
+    what = "undone (no reboot)" if m.get("undone") else "reboot"
+    print(f"claude-reboot {what}: armed {_when(m.get('created'))}, "
+          f"restored {_when(m.get('claimed'))}")
+    print("\n".join(rows) or "  (nothing was recorded)")
+    n_chats = len(snap.get("chats") or [])
+    n_carry = len(m.get("carry_on") or [])
+    if missing:
+        print(f"{len(missing)} did not come back")
+        cs._notify(f"Claude reboot: {len(missing)} did not come back",
+                   "\n".join(missing[:12])
+                   + "\n`claude-reboot --status` for details")
+        return 1
+    print("everything came back")
+    if login:
+        cs._notify("Claude reboot: everything came back",
+                   f"{n_chats} chats, {len(snap.get('boards') or [])} boards, "
+                   f"{n_carry} carrying on")
+    return 0
+
+
+# ------------------------------------------------------------------ undo
+
+def undo(reason="asked"):
+    """The reboot did not happen: claim the marker now and carry on."""
+    pend = cs._load_json(cs.REBOOT_PENDING)
+    if not pend:
+        print("no armed claude-reboot marker")
+        return 0
+    pend.update(claimed=_now(), claimed_boot_id=cs.boot_id(), undone=reason)
+    cs._write_json(cs.REBOOT_LAST, pend)
+    cs.REBOOT_PENDING.unlink(missing_ok=True)
+    rc = carry_on()
+    n = len(pend.get("carry_on") or [])
+    cs._notify("Claude reboot did not happen",
+               f"{reason}\n{n} stopped chat(s) carried on now; their windows "
+               "are on the board list.")
+    return rc
+
+
+# ------------------------------------------------------------------ reboot
+
+def _snapshot_lines(snap):
+    names = cs.job_names()
+    out = []
+    for e in cs.plan(snap):
+        spot = (f"screen {e['monitor']} col {e['column']}"
+                if e.get("monitor") is not None else "unplaced")
+        out.append(f"  chat   {e['chat'][:8]}  {spot:<17} "
+                   f"{(e.get('project') or '-'):<12} {cs._describe(e, names)}")
+    for b in snap.get("boards") or []:
+        out.append(f"  board  (no chat open)               "
+                   f"{(b.get('project') or '-'):<12} {b.get('cwd') or ''}")
+    return out
+
+
+def _target_lines(targets, skipped):
+    out = []
+    for t in targets:
+        verb = "stop now" if t["how"] == "stop" else "ends with reboot"
+        out.append(f"  {t['short']}  {t['kind']:<11} {verb:<16} "
+                   f"{t['name'][:40]:<40} {t['cwd'].replace(str(HOME), '~')}")
+    for s in skipped:
+        out.append(f"  {s['sessionId'][:8]}  left alone: {s['why']}  "
+                   f"{s['name'][:40]}")
+    return out
+
+
+def plan_now():
+    """(snapshot, targets, skipped, reused) exactly as a real run would."""
+    snap, reused = None, False
+    pend = cs._load_json(cs.REBOOT_PENDING)
+    if pend and cs.reboot_verdict(pend, cs.boot_id(), cs.boot_time()) == \
+            "same-boot" and _now() - float(pend.get("created") or 0) < \
+            REUSE_WINDOW:
+        # A second run right after the first (that one stopped agents and
+        # failed to reboot): its snapshot still shows the full desktop, a new
+        # one would not.
+        snap = cs._load_json(pend.get("snapshot") or cs.REBOOT_SNAPSHOT)
+        reused = bool(snap)
+    if not snap:
+        snap = cs.snapshot()
+    targets, skipped = carry_on_targets(cp.agents(), cp.self_ids())
+    if reused:
+        have = {t["sessionId"] for t in targets}
+        targets += [t for t in pend.get("carry_on") or []
+                    if t["sessionId"] not in have]
+    return snap, targets, skipped, reused
+
+
+def dry_run():
+    up = session_up()
+    snap, targets, skipped, reused = plan_now()
+    print("claude-reboot --dry-run: nothing is saved, stopped or rebooted\n")
+    print(f"Would save the desktop to {cs.REBOOT_SNAPSHOT}"
+          + (" (reusing the one armed earlier)" if reused else "") + ":")
+    print("\n".join(_snapshot_lines(snap)) or "  (no chat windows open)")
+    print(f"\nWould carry on after login ({len(targets)}):")
+    print("\n".join(_target_lines(targets, skipped)) or "  (nothing working)")
+    print("\nThen: arm reboot/pending.json, stop the 'stop now' ones, and run"
+          "\n  gnome-session-quit --reboot --no-prompt   on "
+          f"{os.environ.get('DBUS_SESSION_BUS_ADDRESS', '?')}"
+          f"\n  session answers and can reboot: {'yes' if up else 'NO'}")
+    print(f"\nAt login: carry on the {len(targets)} above with "
+          "`claude --bg --resume <id> <carry on>`,\nthen reopen "
+          f"{len(snap.get('chats') or [])} chat windows and "
+          f"{len(snap.get('boards') or [])} empty boards from that snapshot, "
+          "then `claude-reboot --status --login`.")
+    print(f"claude binary: {claude_label()}")
+    return 0 if up else 1
+
+
+def reboot():
+    if not session_up():
+        print("can't reach the GNOME session (or it says it cannot reboot) on "
+              f"{os.environ.get('DBUS_SESSION_BUS_ADDRESS', 'no bus')}; "
+              "nothing was changed", file=sys.stderr)
+        return 1
+    snap, targets, skipped, reused = plan_now()
+    if not reused:
+        cs._write_json(cs.REBOOT_SNAPSHOT, snap)
+    marker = {"version": 1, "created": _now(), "boot_id": cs.boot_id(),
+              "snapshot": str(cs.REBOOT_SNAPSHOT), "carry_on": targets,
+              "claude": cp.CLAUDE}
+    cs._write_json(cs.REBOOT_PENDING, marker)
+    print(f"saved {len(snap.get('chats') or [])} chat windows and "
+          f"{len(snap.get('boards') or [])} boards")
+    print("\n".join(_target_lines(targets, skipped)))
+    for t in targets:
+        if t["how"] == "stop":
+            t["stopped"] = bool(cp.stop_agent(t["short"]))
+    cs._write_json(cs.REBOOT_PENDING, marker)
+    print(f"{len(targets)} to carry on after login; rebooting now")
+    return request_reboot()
+
+
+def request_reboot():
+    try:
+        r = subprocess.run(["gnome-session-quit", "--reboot", "--no-prompt"],
+                           capture_output=True, text=True, timeout=90)
+        rc, out = r.returncode, (r.stdout + r.stderr).strip()
+    except subprocess.TimeoutExpired:
+        rc, out = None, "timeout"
+    except OSError as e:
+        rc, out = 127, str(e)
+    if rc not in (0, None) and not TIMEOUT_RE.search(out):
+        # Refused outright. systemctl works from a local terminal in the
+        # active session (polkit), not over ssh, so it is only a fallback.
+        print(f"gnome-session-quit said: {out[:200]}; trying systemctl")
+        try:
+            r = subprocess.run(["systemctl", "reboot"], capture_output=True,
+                               text=True, timeout=30)
+            ok = r.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            ok = False
+        if not ok:
+            return undo("the reboot request was refused")
+    # Locally this process dies with the session; over ssh with the machine.
+    end = _now() + REBOOT_WAIT
+    while _now() < end:
+        time.sleep(5)
+    if session_up() and not system_stopping():
+        return undo("the desktop was still up 4 minutes after asking to "
+                    "reboot (an app or dialog may be blocking it)")
+    return 0
+
+
+def main():
+    args = sys.argv[1:]
+    if "-h" in args or "--help" in args:
+        print(__doc__.strip())
+        return 0
+    if "--dry-run" in args or "-n" in args:
+        return dry_run()
+    if "--status" in args:
+        return status(login="--login" in args)
+    if "--carry-on" in args:
+        return carry_on()
+    if "--undo" in args:
+        return undo()
+    unknown = [a for a in args if a.startswith("-")]
+    if unknown or args:
+        print(f"unknown argument: {(unknown or args)[0]} (try --help)",
+              file=sys.stderr)
+        return 2
+    return reboot()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
