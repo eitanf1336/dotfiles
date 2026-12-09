@@ -1,0 +1,14 @@
+[Unit]
+Description=FocusRace relay (agent5): every message of his in the "FocusRace" WhatsApp group goes into the FocusRace Shorts chat on the laptop (5df28089)
+After=network-online.target whatsapp-bridge.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=PATH=%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/state/agent5/relay-focusrace.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
