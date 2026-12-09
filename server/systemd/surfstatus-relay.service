@@ -1,0 +1,14 @@
+[Unit]
+Description=Surf Status relay (agent6): every message of his in the "Surf Status" WhatsApp group goes into the SurfStatus shorts chat on the laptop (25c4d191)
+After=network-online.target whatsapp-bridge.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=PATH=%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/state/agent6/relay-surfstatus.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
