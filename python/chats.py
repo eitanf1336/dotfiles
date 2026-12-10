@@ -30,6 +30,13 @@ Keys:
   Ctrl+S       show ONLY marked chats — both ★ and ♡, everything else hidden.
                Press again to go back to the full board. Not remembered between
                launches, so the board never opens mysteriously half-empty.
+  h            hide the selected chat: it drops out of every list and count,
+               in its project and in "All projects". Nothing is deleted, and it
+               keeps its category, project and marks. h on a hidden chat
+               unhides it. From a shell: `claude-c-file hide|unhide --session <id>`.
+  Ctrl+H       show (or stop showing) hidden chats, drawn dim with a ◌, and
+               hidden projects. The same switch as Ctrl+H in the P panel, and
+               remembered between launches. / finds hidden chats only while on.
   1..6         file the selected chat into a category. A freshly-filed chat
                sorts to the TOP of its category, so an accidental move stays in
                plain sight instead of sinking into a big pile.
@@ -1339,6 +1346,12 @@ STARRED_STORE = HOME / ".claude" / "chats" / "starred.json"
 # want it years from now". Both are folded in by the Ctrl+S marked-only filter.
 SPECIAL_STORE = HOME / ".claude" / "chats" / "special.json"
 
+# sessionId -> epoch seconds when you hid it ('h' on the board, or
+# `claude-c-file hide`). A hidden chat leaves every list and count until Ctrl+H
+# (self.show_hidden, shared with hidden projects) shows it again, dim with a ◌.
+# It is only a filter: the chat keeps its category, project and marks.
+HIDDEN_CHATS_STORE = HOME / ".claude" / "chats" / "hidden_chats.json"
+
 
 # sessionId -> epoch seconds when /pause was run in that chat. The loudest mark
 # on the board: a red bar reading PAUSED, so a parked chat can't be mistaken
@@ -1392,6 +1405,10 @@ def load_starred():
 
 def load_special():
     return _load_json(SPECIAL_STORE)
+
+
+def load_hidden_chats():
+    return _load_json(HIDDEN_CHATS_STORE)
 
 
 def claude_names():
@@ -1552,6 +1569,7 @@ class App:
         self.starred = load_starred()  # sessionId -> True (highlighted row)
         self.special = load_special()  # sessionId -> True (quiet ♡ keepsake mark)
         self.paused = load_paused()    # sessionId -> paused-at (loud red PAUSED bar)
+        self.hidden_ids = load_hidden_chats()  # sessionId -> hidden-at ('h'; ^H shows)
         # Ctrl+S: show only ★/♡ chats. Session-only on purpose (NOT persisted
         # like show_hidden): a filter that survives a restart would reopen the
         # board looking like most of the chats had vanished.
@@ -2206,7 +2224,8 @@ class App:
             else:
                 cnt = sum(1 for c in self.all_chats
                           if project_key_for(c, self.tags) == path
-                          and (self.show_older or c["id"] not in self.folded))
+                          and (self.show_older or c["id"] not in self.folded)
+                          and (self.show_hidden or c["id"] not in self.hidden_ids))
                 if os.path.isabs(path):
                     detail = f"{path}   ({cnt})"
                 else:
@@ -2411,6 +2430,10 @@ class App:
             # An older copy hides only while the copy replacing it is in this view.
             here = {c["id"] for c in cs}
             cs = [c for c in cs if self.folded.get(c["id"]) not in here]
+        if self.hidden_ids and not self.show_hidden:
+            # Chats you hid ('h'). After the fold on purpose, so older copies
+            # folded behind a hidden chat stay folded away with it.
+            cs = [c for c in cs if c["id"] not in self.hidden_ids]
         return cs
 
     def grouped(self):
@@ -2642,6 +2665,7 @@ class App:
                 self.starred = load_starred()
                 self.special = load_special()
                 self.paused = self._settle_paused()
+                self.hidden_ids = load_hidden_chats()
                 self.moved = load_moved()
                 self.tags = load_project_tags()
                 self.superseded_map = load_superseded()  # rescan() resolves & sets self.superseded
@@ -2713,6 +2737,27 @@ class App:
                 self.message = "Showing all chats"
             self.sel = min(self.sel, max(0, len(nav) - 1))
             self.scroll = 0
+        elif ch in (ord("h"), ord("H")):
+            # Hide the selected chat, or unhide it if it is already hidden.
+            # Same letter that hides a project in the P panel.
+            c = self.selected_chat(nav)
+            if c:
+                name = _clamp(self.display_title(c), 40)
+                if c["id"] in self.hidden_ids:
+                    self.hidden_ids = _json_set(HIDDEN_CHATS_STORE, c["id"], None)
+                    self.message = f"Unhidden “{name}”"
+                else:
+                    self.hidden_ids = _json_set(HIDDEN_CHATS_STORE, c["id"],
+                                                time.time())
+                    self.message = f"Hidden “{name}”" + (
+                        "" if self.show_hidden
+                        else "  ·  ^H shows hidden chats, h on one unhides it")
+        elif ch == 8:  # Ctrl+H: show / stop showing hidden chats and projects
+            self.show_hidden = not self.show_hidden
+            _json_update(PROJECTS_STORE,
+                         lambda d: d.__setitem__("show_hidden", self.show_hidden))
+            self.message = ("Showing hidden chats and projects (dim ◌)  ·  ^H to hide"
+                            if self.show_hidden else "Hidden chats and projects hidden again")
         elif ch in (ord("u"), ord("U")):
             self._undo_move()
         elif ch in (ord("a"),):
@@ -2904,7 +2949,8 @@ class App:
             except curses.error:
                 pass
         help1 = ("Enter open   / find   Space fold   a older copies   n new   r rename   m move   "
-                 "o mode   f fork   B bypass   x stop   s mark ★♡   ^S marked   1-6 file   u undo   "
+                 "o mode   f fork   B bypass   x stop   s mark ★♡   ^S marked   h hide   ^H hidden   "
+                 "1-6 file   u undo   "
                  "d delete   P projects   ^R reload   q quit")
         self.stdscr.addstr(1, 0, help1[: w - 1], curses.color_pair(8) | curses.A_DIM)
         legend = "  ".join(f"{i+1}:{CATEGORIES[i]}" for i in range(6))
@@ -3024,6 +3070,11 @@ class App:
                     # kept instead of folded away. The arrow says "the newer copy
                     # of this is on the board too" without hiding anything.
                     t = "⤷ " + t
+                hidden = c["id"] in self.hidden_ids
+                if hidden:
+                    # Only on screen while ^H shows hidden things: the same ◌ the
+                    # P panel puts on a hidden project, on a dim row.
+                    t = "◌ " + t
                 if _dwidth(t) > avail:
                     t = _clamp(t, max(0, avail - 1)) + "…"
                 # _bidi() keeps a Hebrew/RTL name from flipping the whole row;
@@ -3040,12 +3091,14 @@ class App:
                 else:
                     attr = ((curses.color_pair(11) | curses.A_BOLD) if paused
                             else (curses.color_pair(10) | curses.A_BOLD)
-                            if starred else curses.A_NORMAL)
+                            if starred else curses.A_DIM if hidden
+                            else curses.A_NORMAL)
                     # The [project] tag is written in that project's own color —
                     # the whole point in the "all projects" view, where rows from
                     # different projects sit side by side. A starred row keeps its
                     # solid yellow bar (a colored tag would punch a hole in it).
-                    tag_color = None if (starred or paused) else self.project_color(pkey)
+                    tag_color = (None if (starred or paused or hidden)
+                                 else self.project_color(pkey))
                     if tag_color:
                         head = _clamp(_bidi(t) + pad, w - 1 - len(prefix))
                         self.stdscr.addstr(line_y, len(prefix), head, attr)
@@ -3145,13 +3198,14 @@ def prompt_effort(default=None):
 
 
 # Model picker for new chats, shown right after the thinking-level one. Labels
-# are what you see; values go to `claude --model`. Full ids, not aliases, so a
-# new release never silently changes what "opus" means here.
+# are what you see; values go to `claude --model`. Aliases, not full ids, on
+# purpose: Claude Code resolves each alias to the latest model of that family,
+# so a new release is picked up with no edit here (his ask, 22 Nov 2026).
 MODELS = [
-    ("opus",   "claude-opus-5-5",           "everyday default"),
-    ("sonnet", "claude-sonnet-5",           "cheaper, quick jobs"),
-    ("haiku",  "claude-haiku-4-5-20251001", "cheapest, trivial jobs"),
-    ("fable",  "claude-fable-5-1",          "most capable, burns tokens: hard problems only"),
+    ("opus",   "opus",                      "everyday default"),
+    ("sonnet", "sonnet",                    "cheaper, quick jobs"),
+    ("haiku",  "haiku",                     "cheapest, trivial jobs"),
+    ("fable",  "fable",                     "most capable, burns tokens: hard problems only"),
 ]
 _MODEL_NAMES = [m[0] for m in MODELS]
 
@@ -3349,6 +3403,11 @@ def open_remote_chat(app, c, action):
     so Ctrl+Z detaches and the agent keeps running on the host."""
     host = c["host"]
     rec = app._agents.get(c["id"]) or {}
+    if rec.get("host") != host:
+        # A leftover LOCAL agent of a chat moved with /to-server shadows the
+        # host's record and sent us to `claude attach <local id>` on the host,
+        # which does not exist there (26 Nov 2026). Trust the host's record.
+        rec = remote_agents().get(c["id"]) or {}
     cfg = rec.get("config") or _load_json(PROJECT_CONFIG_DIRS_STORE).get(
         app.tags.get(c["id"]) or "") or ""
     env = _remote_cfg_prefix(cfg)

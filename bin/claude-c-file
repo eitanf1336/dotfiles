@@ -4,6 +4,13 @@ the terminal it is open in back onto the board.
 
   claude-c-file done            file as "Done"
   claude-c-file not-committed   file as "Done, Not Committed" (the board's key 5)
+  claude-c-file pause           paint the chat's row as a red PAUSED bar (the
+                                chat stays open and keeps its category; the mark
+                                clears itself when you next type into the chat)
+  claude-c-file unpause         remove the PAUSED mark by hand
+  claude-c-file hide            hide the chat from the board (Ctrl+H on the
+                                board shows hidden chats); closes nothing
+  claude-c-file unhide          put a hidden chat back on the board
 
 Meant to be run from inside a chat (the /done and /cdone slash commands): the
 chat is $CLAUDE_CODE_SESSION_ID. Pass --session <id> to file another one.
@@ -119,6 +126,18 @@ def main(argv):
         return 2
 
     board = load_board()
+    if argv[0] in ("pause", "unpause"):
+        paused = argv[0] == "pause"
+        board._json_set(board.PAUSED_STORE, session, time.time() if paused else None)
+        print("Marked PAUSED on the board." if paused else "PAUSED mark removed.")
+        return 0
+    if argv[0] in ("hide", "unhide"):
+        hide = argv[0] == "hide"
+        board._json_set(board.HIDDEN_CHATS_STORE, session,
+                        time.time() if hide else None)
+        print("Hidden from the board (Ctrl+H there shows hidden chats)."
+              if hide else "Unhidden: back on the board.")
+        return 0
     cat = category_for(argv[0], board)
     if not cat:
         print(f"unknown category {argv[0]!r}: use done or not-committed")
