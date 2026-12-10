@@ -63,6 +63,16 @@ case "$DECISION" in
     exit 0 ;;
 esac
 
+# --- a blackout (takeover) must not swallow the alarm: its black screen sits above the
+# light and its freezer holds Spotify and the audio helpers. Take down only the screen and
+# thaw only what the alarm needs; the blackout's job itself keeps running untouched.
+if systemctl --user is-active --quiet takeover-job 2>/dev/null || [ -s "$HOME/.cache/takeover/frozen" ]; then
+  stamp "blackout active: closing its screen, thawing spotify and audio"
+  for pid in $(pgrep -u "$(id -u)" -f 'python3 - .*[.]cache/takeover/progress'); do kill "$pid" 2>/dev/null; done
+  takeover thaw spotify filter-chain mpris-proxy sound-watch media-keep-awake sunrise >> "$LOG" 2>&1
+  sleep 3
+fi
+
 python3 "$DIR/engine.py" real
 
 # one-shot alarms disarm themselves after firing

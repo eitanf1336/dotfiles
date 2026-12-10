@@ -97,7 +97,18 @@ def prep_audio(cfg):
         log(f"audio sink pinned id={sid} (match {cfg['sink_match']})")
     else:
         log("dock sink not found -> using @DEFAULT_AUDIO_SINK@")
-def setvol(v): _run(["wpctl","set-volume",SINK["id"],f"{max(0.0,min(1.0,v)):.3f}"])
+    unmute_all()
+def unmute_all():
+    """Muted computer must not silence the alarm: unmute the sink in use, the default sink
+    and every playing stream (a per-app mute on Spotify or on the fallback tone)."""
+    for sid in {SINK["id"], "@DEFAULT_AUDIO_SINK@"}: _run(["wpctl","set-mute",sid,"0"])
+    r = _run(["pactl","list","short","sink-inputs"], 5)
+    for line in (r.stdout.splitlines() if r and r.stdout else []):
+        _run(["pactl","set-sink-input-mute",line.split()[0],"0"], 5)
+_um = {"t": 0.0}
+def setvol(v):
+    _run(["wpctl","set-volume",SINK["id"],f"{max(0.0,min(1.0,v)):.3f}"])
+    if time.time() - _um["t"] > 20: _um["t"] = time.time(); unmute_all()
 
 # ---------- fallback tone ----------
 _fb = {"proc": None}
