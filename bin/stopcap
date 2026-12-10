@@ -1,0 +1,33 @@
+#!/bin/bash
+# stopcap [HOURS]  lift the 80% battery charge cap for HOURS (default 24), then restore it.
+# stopcap 0 | off  restore the cap now.   stopcap status  show the state.
+F=/sys/class/power_supply/BAT0/charge_control_end_threshold
+CAP=80
+UNIT=stopcap-restore
+arg="${1:-24}"
+if [ ! -w "$F" ]; then
+  echo "Cannot write $F (udev rule not installed yet; run linux-setup's charge cap install)." >&2
+  exit 1
+fi
+case "$arg" in
+  status)
+    echo "Charge limit: $(cat $F)%"
+    systemctl --user list-timers "$UNIT.timer" --no-legend 2>/dev/null | grep -q . \
+      && echo "Cap returns: $(systemctl --user show "$UNIT.timer" -p NextElapseUSecRealtime --value)"
+    exit 0 ;;
+  0|off|on)
+    systemctl --user stop "$UNIT.timer" 2>/dev/null || true
+    echo $CAP > "$F"; echo "Cap back on: charging stops at $CAP%."; exit 0 ;;
+esac
+if ! [[ "$arg" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+  echo "usage: stopcap [HOURS|0|status]" >&2; exit 2
+fi
+mins=$(awk -v h="$arg" 'BEGIN{printf "%d", h*60+0.5}')
+when=$(date -d "+$mins minutes" '+%Y-%m-%d %H:%M:%S')
+systemctl --user stop "$UNIT.timer" 2>/dev/null || true
+systemctl --user reset-failed "$UNIT.service" "$UNIT.timer" 2>/dev/null || true
+echo 100 > "$F"
+# Wall-clock timer, so time spent suspended counts. A reboot restores the cap anyway (udev).
+systemd-run --user --quiet --unit="$UNIT" --on-calendar="$when" --timer-property=Persistent=false \
+  /bin/sh -c "echo $CAP > $F"
+echo "Cap off: charging to 100% until $(date -d "$when" '+%a %H:%M')."

@@ -1,2 +1,5 @@
 # Cap battery charging at 80% (ASUS). Saves battery wear while plugged in all day.
-ACTION=="add|change", SUBSYSTEM=="power_supply", KERNEL=="BAT0", ATTR{charge_control_end_threshold}="80"
+# Fires once when asus-nb-wmi loads (it adds the threshold file), not on every
+# battery "change" event, so `stopcap` can lift the cap without udev undoing it.
+# The file is made writable by eitan so `stopcap` needs no password.
+ACTION=="add", SUBSYSTEM=="platform", KERNEL=="asus-nb-wmi", RUN+="/bin/sh -c 'f=/sys/class/power_supply/BAT0/charge_control_end_threshold; for i in 1 2 3 4 5 6 7 8 9 10; do [ -e $f ] && break; sleep 1; done; echo 80 > $f; chgrp eitan $f; chmod 0664 $f'"
