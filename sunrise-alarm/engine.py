@@ -102,9 +102,12 @@ def unmute_all():
     """Muted computer must not silence the alarm: unmute the sink in use, the default sink
     and every playing stream (a per-app mute on Spotify or on the fallback tone)."""
     for sid in {SINK["id"], "@DEFAULT_AUDIO_SINK@"}: _run(["wpctl","set-mute",sid,"0"])
-    r = _run(["pactl","list","short","sink-inputs"], 5)
+    r = _run(["wpctl","status"], 5); inseg = False
     for line in (r.stdout.splitlines() if r and r.stdout else []):
-        _run(["pactl","set-sink-input-mute",line.split()[0],"0"], 5)
+        if "Streams:" in line: inseg = True; continue
+        if inseg and not line.strip(): break
+        m = re.match(r'\s+(\d+)\.\s', line) if inseg and ">" not in line else None
+        if m: _run(["wpctl","set-mute",m.group(1),"0"], 5)
 _um = {"t": 0.0}
 def setvol(v):
     _run(["wpctl","set-volume",SINK["id"],f"{max(0.0,min(1.0,v)):.3f}"])
