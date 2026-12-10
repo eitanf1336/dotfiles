@@ -1,0 +1,14 @@
+[Unit]
+Description=Advertising publish tick: read releases, post released shorts on their daily slot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/code/MyProjects/Advertising
+Environment=PATH=%h/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 %h/code/MyProjects/Advertising/bin/adv publish-tick
+# a browser upload plus YouTube's checks can take a while; the lock stops overlapping ticks
+TimeoutStartSec=2h
+Nice=5

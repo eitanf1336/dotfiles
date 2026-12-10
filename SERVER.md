@@ -63,6 +63,13 @@ Eitan has two Linux machines on one Tailscale network:
   unit 20 min before every SpaceX T-0: headless Chrome (Iris Xe, ANGLE gl-egl) films the live Apeirion page, `edit.py` cuts an
   X post package, rsynced to the laptop `~/Videos/Launch Posts/`. One Chrome at a time; never posts. Code in
   `apeirion-client/scripts/live-timelapse/` (dist copy at `apeirion-client/dist`), data `~/launch-recorder-data/`.
+- Shorts auto-publisher (10 Dec 2026): `advertising-publish.timer` runs `Advertising/bin/adv publish-tick` every 10 min
+  for SurfStatus, FocusRace and Apeirion: reads `release <name>` from HIS messages in each project's group, then posts
+  released videos once a day to every connected platform. `live = false` in each `projects/<key>/publish.toml` until he
+  says go (while false it posts and sends nothing). Browser platforms (YouTube, TikTok, X) use ONE Chrome profile per
+  project, `~/.local/share/advertising/chrome/<project>` (CDP ports 9341-9343), never opened while another Chrome has
+  it; Apeirion's X goes through x-post's cookies. Queue and state in `projects/<key>/publish/` (never rsync over it).
+  Docs: `Advertising/PUBLISH.md`, `ACCOUNTS.md`.
 - Deed job: see `~/fleet-staging/deed-cutover.sh` (moves the deed chat, watcher, canary, push-limits and the
   deed login to the server; after it, `claude-c-deed` opens the deed board ON the server over ssh).
 
