@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""claude-limits-shutdown - cut every Claude off its login once the weekly quota runs low.
+
+Usage:
+  claude-limits-shutdown PCT HOURS   arm: for the next HOURS, if the weekly limit's
+                                     REMAINING share drops below PCT% (that is, used
+                                     goes above 100-PCT%), pull the login on the
+                                     laptop and the server so every Claude stops
+  claude-limits-shutdown off         disarm, and if it already fired, put the logins
+                                     back (refreshed first) and restart the timers
+  claude-limits-shutdown status      what it is doing right now
+  claude-limits-shutdown check       one watch round (the systemd timer runs this)
+
+How the cut works (laptop, then the server over ssh, both on the same account):
+  1. the login-keeping timers are stopped (keepfresh, creds-guard, account-sync,
+     account-heal), so nothing puts the login back or refreshes it;
+  2. `claude-account sync` copies the live login into its slot, then
+     ~/.claude/.credentials.json is deleted. The slot is now the ONLY copy, so
+     nothing can rotate a token behind it; a backup also goes to the state dir.
+  3. every check round while cut, a login file that reappeared (a chat that
+     refreshed, a switch) is folded back into its slot and deleted again.
+
+`off` refreshes the slot first (`claude-account refresh <slot>`), so the chats
+never see an expired token and never race each other to refresh it (the
+2026-09-15 strand), copies it back, runs keepfresh and restarts the timers.
+
+Once fired it stays cut until `off`, even after HOURS pass. If HOURS pass
+without firing, it disarms itself. Fired = a WhatsApp to the My Claude group.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+
+HOME = os.path.expanduser("~")
+CFG = os.path.join(HOME, ".claude")
+LIVE = os.path.join(CFG, ".credentials.json")
+ACCOUNTS = os.path.join(CFG, "accounts")
+STATE_DIR = os.path.join(HOME, ".local/state/claude-limits-shutdown")
+STATE = os.path.join(STATE_DIR, "state.json")
+LOG = os.path.join(STATE_DIR, "log")
+UNIT = "claude-limits-shutdown"
+KEEP_UNITS = os.path.join(HOME, ".config/takeover/keep-units")
+GUARD_TIMERS = ["claude-account-keepfresh.timer", "claude-creds-guard.timer",
+                "claude-account-sync.timer", "claude-account-heal.timer"]
+SERVER_BIN = "~/bin/claude-limits-shutdown"
+BRIDGE = os.environ.get("CWB_BRIDGE_SEND", "http://localhost:8080/api/send")
+MY_CLAUDE = os.environ.get("CLS_WA_JID", "120363410856554324@g.us")
+INTERVAL = 120          # seconds between checks; claude-limits caches 90s anyway
+MAX_AGE = 600           # never act on a reading older than this
+
+
+def log(msg):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    line = time.strftime("%Y-%m-%d %H:%M:%S ") + msg
+    with open(LOG, "a") as f:
+        f.write(line + "\n")
+    if sys.stdout.isatty():
+        print(msg)
+
+
+def read_state():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def write_state(st):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f, indent=2)
+    os.replace(tmp, STATE)
+
+
+def run(cmd, timeout=60):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, (r.stdout + r.stderr).strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, str(e)
+
+
+def has_tokens(path):
+    try:
+        with open(path) as f:
+            o = json.load(f).get("claudeAiOauth") or {}
+        return bool(o.get("refreshToken") or o.get("accessToken"))
+    except (OSError, ValueError):
+        return False
+
+
+def active_slot():
+    try:
+        with open(os.path.join(ACCOUNTS, "active")) as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+def whatsapp(text):
+    try:
+        req = urllib.request.Request(
+            BRIDGE, data=json.dumps({"recipient": MY_CLAUDE, "message": text, "store_local": True}).encode(),
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            log(f"whatsapp -> {r.status}")
+    except Exception as e:  # noqa: BLE001
+        log(f"whatsapp FAILED: {e}")
+
+
+# ---------- local cut / restore (also what the server runs over ssh) ----------
+
+def fold_back():
+    """A login file that reappeared goes into its slot and off the live path."""
+    if not os.path.exists(LIVE):
+        return False
+    if has_tokens(LIVE):
+        slot = active_slot()
+        if slot and os.path.isdir(os.path.join(ACCOUNTS, slot)):
+            dst = os.path.join(ACCOUNTS, slot, "credentials.json")
+            shutil.copy2(LIVE, dst)
+            os.chmod(dst, 0o600)
+        bk = os.path.join(STATE_DIR, f"credentials.{int(time.time())}.json")
+        shutil.copy2(LIVE, bk)
+        os.chmod(bk, 0o600)
+    os.unlink(LIVE)
+    return True
+
+
+def local_cut():
+    os.makedirs(STATE_DIR, exist_ok=True)
+    stopped = []
+    for t in GUARD_TIMERS:
+        rc, _ = run(["systemctl", "--user", "is-active", "--quiet", t])
+        if rc == 0:
+            run(["systemctl", "--user", "stop", t])
+            stopped.append(t)
+    with open(os.path.join(STATE_DIR, "stopped-timers"), "w") as f:
+        f.write("\n".join(stopped))
+    run(["claude-account", "sync"])
+    folded = fold_back()
+    log(f"cut: login removed={folded}, timers stopped={stopped}")
+    return folded
+
+
+def local_enforce():
+    if fold_back():
+        log("enforce: a login reappeared, folded back into its slot and removed")
+
+
+def local_restore():
+    slot = active_slot()
+    msgs = []
+    if os.path.exists(LIVE) and has_tokens(LIVE):
+        msgs.append("login file already present, left as is")
+    elif slot:
+        rc, out = run(["claude-account", "refresh", slot], timeout=90)
+        msgs.append(f"refresh {slot}: {out.splitlines()[-1] if out else rc}")
+        src = os.path.join(ACCOUNTS, slot, "credentials.json")
+        if has_tokens(src):
+            tmp = LIVE + ".cls-tmp"
+            shutil.copy2(src, tmp)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, LIVE)
+            msgs.append(f"login restored from slot {slot}")
+        else:
+            msgs.append(f"SLOT {slot} HAS NO TOKENS, login NOT restored (backups in {STATE_DIR})")
+    else:
+        msgs.append("no active slot marker, login NOT restored")
+    run(["claude-account", "keepfresh", "-q"], timeout=90)
+    try:
+        with open(os.path.join(STATE_DIR, "stopped-timers")) as f:
+            timers = [t for t in f.read().split() if t]
+    except OSError:
+        timers = []
+    for t in timers:
+        run(["systemctl", "--user", "start", t])
+    if timers:
+        msgs.append(f"timers restarted: {', '.join(timers)}")
+    try:
+        os.unlink(os.path.join(STATE_DIR, "stopped-timers"))
+    except OSError:
+        pass
+    for m in msgs:
+        log("restore: " + m)
+    return msgs
+
+
+def server(sub):
+    rc, out = run(["ssh", "-o", "ConnectTimeout=8", "-o", "BatchMode=yes",
+                   "-o", "ControlMaster=no", "-o", "ControlPath=none", "server",
+                   f"{SERVER_BIN} {sub}"], timeout=150)
+    log(f"server {sub}: rc={rc} {out[-300:]}")
+    return rc, out
+
+
+# ---------- the watcher ----------
+
+def remaining_pct():
+    rc, out = run(["claude-limits", "--json"], timeout=60)
+    try:
+        d = json.loads(out)
+    except ValueError:
+        return None, "no reading"
+    meta = d.get("_claude_limits") or {}
+    if (meta.get("age_seconds") or 0) > MAX_AGE:
+        return None, f"reading {int(meta['age_seconds'])}s old"
+    for lim in d.get("limits") or []:
+        if lim.get("kind") == "weekly_all":
+            used = lim.get("percent_precise", lim.get("percent"))
+            return 100.0 - float(used), None
+    sd = d.get("seven_day") or {}
+    if sd.get("utilization") is not None:
+        return 100.0 - float(sd["utilization"]), None
+    return None, "no weekly limit in reading"
+
+
+def stop_timer_unit():
+    run(["systemctl", "--user", "stop", f"{UNIT}.timer", f"{UNIT}.service"])
+    run(["systemctl", "--user", "reset-failed", f"{UNIT}.timer", f"{UNIT}.service"])
+
+
+def fire(st, rem):
+    st["fired_at"] = time.time()
+    st["fired_remaining"] = rem
+    write_state(st)
+    log(f"FIRING: weekly remaining {rem:.1f}% < {st['pct']}%")
+    local_cut()
+    rc, _ = server("_cut")
+    st["server_cut"] = rc == 0
+    write_state(st)
+    whatsapp(f"claude-limits-shutdown: weekly quota left {rem:.0f}% (< {st['pct']}%). "
+             f"All Claude logins are OFF on the laptop"
+             f"{' and the server' if rc == 0 else ' (server cut FAILED)'}. "
+             f"Bring them back: claude-limits-shutdown off")
+
+
+def cmd_check():
+    st = read_state()
+    if not st:
+        stop_timer_unit()
+        return 0
+    if st.get("fired_at"):
+        local_enforce()
+        server("_enforce")
+        return 0
+    if time.time() > st["until"]:
+        log("window over without firing, disarmed")
+        os.unlink(STATE)
+        stop_timer_unit()
+        return 0
+    rem, err = remaining_pct()
+    if rem is None:
+        log(f"check: skipped ({err})")
+        return 0
+    st["last_remaining"], st["last_check"] = rem, time.time()
+    write_state(st)
+    if rem < st["pct"]:
+        fire(st, rem)
+    return 0
+
+
+def cmd_arm(pct, hours):
+    if not 0 < pct <= 100 or hours <= 0:
+        sys.exit("PCT must be 1-100 and HOURS > 0")
+    old = read_state()
+    if old and old.get("fired_at"):
+        sys.exit("It already fired and the logins are off. Run `claude-limits-shutdown off` first.")
+    # the server needs the same script for the cut
+    rc, out = run(["rsync", "-a", os.path.realpath(__file__), "server:bin/claude-limits-shutdown"], timeout=60)
+    if rc:
+        print(f"warning: could not copy the script to the server ({out}); "
+              "a cut would then only hit the laptop")
+    st = {"pct": pct, "hours": hours, "armed_at": time.time(),
+          "until": time.time() + hours * 3600}
+    write_state(st)
+    stop_timer_unit()
+    rc, out = run(["systemd-run", "--user", f"--unit={UNIT}",
+                   f"--on-active=5", f"--on-unit-active={INTERVAL}",
+                   "--timer-property=AccuracySec=10s",
+                   os.path.realpath(__file__), "check"])
+    if rc:
+        os.unlink(STATE)
+        sys.exit(f"could not start the watch timer: {out}")
+    try:
+        lines = open(KEEP_UNITS).read().split()
+    except OSError:
+        lines = []
+    if UNIT not in lines and os.path.isdir(os.path.dirname(KEEP_UNITS)):
+        with open(KEEP_UNITS, "a") as f:
+            f.write(UNIT + "\n")
+    log(f"armed: cut when weekly remaining < {pct}% "
+        f"(used > {100 - pct}%), until {time.strftime('%a %d %b %H:%M', time.localtime(st['until']))}")
+    rem, err = remaining_pct()
+    print(f"Armed. Weekly left now: {f'{rem:.0f}%' if rem is not None else err}. "
+          f"Fires below {pct}% left (above {100 - pct}% used) until "
+          f"{time.strftime('%a %d %b %H:%M', time.localtime(st['until']))}.")
+    print("Undo / bring back: claude-limits-shutdown off")
+    return 0
+
+
+def cmd_off():
+    st = read_state()
+    stop_timer_unit()
+    if st and st.get("fired_at"):
+        for m in local_restore():
+            print("laptop: " + m)
+        rc, out = server("_restore")
+        print("server: " + (out or f"rc={rc}"))
+        whatsapp("claude-limits-shutdown off: Claude logins are back on.")
+    elif st:
+        print("Disarmed (it had not fired).")
+    else:
+        print("Nothing was armed.")
+    try:
+        os.unlink(STATE)
+    except OSError:
+        pass
+    log("off")
+    return 0
+
+
+def cmd_status():
+    st = read_state()
+    if not st:
+        print("Not armed.")
+        return 0
+    if st.get("fired_at"):
+        print(f"FIRED {time.strftime('%a %d %b %H:%M', time.localtime(st['fired_at']))} "
+              f"at {st['fired_remaining']:.0f}% left. Logins are OFF. "
+              "`claude-limits-shutdown off` brings them back.")
+    else:
+        last = st.get("last_remaining")
+        print(f"Armed: fires below {st['pct']}% weekly left until "
+              f"{time.strftime('%a %d %b %H:%M', time.localtime(st['until']))}. "
+              f"Last reading: {f'{last:.0f}% left' if last is not None else 'none yet'}.")
+    return 0
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    if a[0] == "off":
+        return cmd_off()
+    if a[0] == "status":
+        return cmd_status()
+    if a[0] == "check":
+        return cmd_check()
+    if a[0] == "_cut":
+        local_cut()
+        return 0
+    if a[0] == "_enforce":
+        local_enforce()
+        return 0
+    if a[0] == "_restore":
+        print("; ".join(local_restore()))
+        return 0
+    try:
+        return cmd_arm(float(a[0]), float(a[1]))
+    except (IndexError, ValueError):
+        print(__doc__)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
