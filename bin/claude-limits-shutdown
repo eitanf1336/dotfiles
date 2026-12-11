@@ -273,7 +273,7 @@ def cmd_arm(pct, hours):
     if old and old.get("fired_at"):
         sys.exit("It already fired and the logins are off. Run `claude-limits-shutdown off` first.")
     # the server needs the same script for the cut
-    rc, out = run(["rsync", "-a", os.path.realpath(__file__), "server:bin/claude-limits-shutdown"], timeout=60)
+    rc, out = run(["rsync", "-a", "-e", "ssh -o ControlMaster=no -o ControlPath=none", os.path.realpath(__file__), "server:bin/claude-limits-shutdown"], timeout=60)
     if rc:
         print(f"warning: could not copy the script to the server ({out}); "
               "a cut would then only hit the laptop")
