@@ -1,0 +1,14 @@
+[Unit]
+Description=Cotube relay (agent2): every message of his in the "Cotube" WhatsApp group goes into the AI Breakthroughs Daily chat on this server (627562e0, follows resumes)
+After=network-online.target whatsapp-bridge.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=PATH=%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/state/agent2/relay-cotube.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
