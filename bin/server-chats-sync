@@ -3,11 +3,20 @@
 # and the live background agents of every Claude config dir there. Loop run by server-chats-sync.service.
 DEST=~/.claude/remote/server
 mkdir -p "$DEST/projects"
+# The live-agents list must never wait on the transcript copy: after the laptop
+# was off for a day (13-14 Dec 2026) the --bwlimit rsync spent many minutes on
+# the backlog, agents.json went stale past claude-c's 120 s limit, every [srv]
+# chat looked dead and Enter tried to resume them instead of attaching. So the
+# rsync runs in the background (one at a time) and agents refresh every 15 s.
+rsync_pid=
 while true; do
-  # MinecraftArena bots log one headless transcript per model call (thousands, GBs):
-  # mirroring them made every board parse them all at startup and hang.
-  rsync -a --append --bwlimit=96 --timeout=20 --exclude='/*-MinecraftArena-runs-*/' --include='/*/' --include='/*/*.jsonl' --exclude='*' \
-      server:.claude/projects/ "$DEST/projects/" 2>/dev/null
+  if [ -z "$rsync_pid" ] || ! kill -0 "$rsync_pid" 2>/dev/null; then
+    # MinecraftArena bots log one headless transcript per model call (thousands, GBs):
+    # mirroring them made every board parse them all at startup and hang.
+    rsync -a --append --bwlimit=96 --timeout=20 --exclude='/*-MinecraftArena-runs-*/' --include='/*/' --include='/*/*.jsonl' --exclude='*' \
+        server:.claude/projects/ "$DEST/projects/" 2>/dev/null &
+    rsync_pid=$!
+  fi
   if out=$(ssh -o ConnectTimeout=8 server '
       printf "[" ; sep=""
       for cfg in "" "$HOME/.claude-deed"; do
