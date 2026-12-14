@@ -1,0 +1,11 @@
+[Unit]
+Description=Kolot server (site and API, 127.0.0.1:5302)
+
+[Service]
+WorkingDirectory=/home/eitan/home/eitan/code/MyProjects/Kolot
+ExecStart=/usr/bin/python3 server/app.py --port 5302 --pulse 60
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

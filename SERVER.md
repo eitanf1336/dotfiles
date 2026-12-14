@@ -20,7 +20,7 @@ Eitan has two Linux machines on one Tailscale network:
    ONE machine runs it. The other machine's copy stays `disable`d (or `mask`ed) as a rollback. Never start both.
 3. **localhost keeps working.** `server-link.service` (laptop) forwards every port listed in
    `~/.config/server-link/ports` from laptop `127.0.0.1:PORT` to the server's `127.0.0.1:PORT`.
-   Currently: 7777 Dashboard, 7790 PolyArena, 7800 ServerScreen, 7830 Technion VPN screen (noVNC), 8080 WhatsApp bridge, 8090 Whatclaude.
+   Currently: 7777 Dashboard, 7790 PolyArena, 7800 ServerScreen, 7830 Technion VPN screen (noVNC), 8080 WhatsApp bridge, 8090 Whatclaude, 5302 Kolot.
    The service is reachable at localhost, but its FILES and DB live on the server: read/change them with `ssh server`.
 4. **Where work goes.** Long, unattended, overnight work: server. Anything touching his screen, browser,
    GPU, or laptop files: laptop. Renders: server by day, laptop only inside a blackout HE started (`farm`).
@@ -56,6 +56,7 @@ Eitan has two Linux machines on one Tailscale network:
   after ~30 s down it pops a laptop notification, and on recovery says how long in My Claude (WhatsApp can't send mid-outage).
   Log `~/.local/state/server-netwatch.log`, outages in `server-netwatch-outages.log`.
 - ServerScreen: `server-screen.service` (:7800) and the kiosk on the server's own display.
+- Kolot (15 Dec 2026): `kolot.service` (site and API, 127.0.0.1:5302, laptop port forwarded by server-link). Code at `/home/eitan/home/eitan/code/MyProjects/Kolot` (same doubled path as the laptop), deploy with `tools/deploy.sh` there, which never copies the database: `server/kolot.db` lives only on the server. Phones reach it inside the tailnet only, through `sudo tailscale serve --bg --http=5302 http://127.0.0.1:5302` (address `http://eitan-vivobook-server.tail10084f.ts.net:5302`; undo with `sudo tailscale serve --http=5302 off`). Never use `tailscale funnel` for it: the footage and portraits have no rights check for a public site.
   Project stats reach it as: laptop `dashboard-laptop-push stats` (hourly; SurfStatus D1/KV via the laptop's wrangler, FocusRace Firebase; Eitan and tests dropped, rules in `TheDashboard/dashboard/collectors/projectstats.py`) -> `dash metric` on the server -> the screen reads The Dashboard. PolyArena was closed on 4 Oct 2026 and is gone from the screen and its money.
 - Technion VPN jump host (29 Oct 2026): the Perimeter81 / Harmony SASE app holds the VPN login on the server (the ONLY owner: the laptop app stays disconnected); `ssh srv3` on the laptop hops through it. Split tunnel since 3 Nov 2026: the app sets a full tunnel, `vpn-watch` swaps it for Technion only (132.68.0.0/16 + the VPN's DNS, *.technion.ac.il names only) and pins Tailscale's own packets to the home router (ip rule fwmark 0x80000 -> table 181). The full tunnel had dragged Tailscale through the VPN: 400-800 ms server chats. See "Technion VPN jump host" below.
 - Render farm: `cuteworld-farm.service` + the `farm` CLI (`farm day|night|status|queue|results`).
