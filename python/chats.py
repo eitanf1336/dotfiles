@@ -2007,6 +2007,26 @@ class App:
                     sid = c["id"]
                     if sid != newest and sid not in keep and not (want and sid.startswith(want)):
                         folded[sid] = newest
+        # A recorded continuation with a DIFFERENT name folds its predecessor too,
+        # once the continuation is the one in use (typed in, or spoke, later than
+        # old). 14 Dec 2026: an old chat sat for days beside the renamed chat that
+        # had taken over, and he told the OLD one to resume ("never again").
+        # Same guards as above, and still a fold, not a removal: 'a' shows it, an
+        # unused continuation hides nothing, typing in old brings it back.
+        by_id = {c["id"]: c for c in self.all_chats}
+        for old, nxt in self.superseded_map.items():
+            c, seen_ids = by_id.get(old), set()
+            while nxt and nxt not in by_id and nxt not in seen_ids:
+                seen_ids.add(nxt)
+                nxt = self.superseded_map.get(nxt)
+            n = by_id.get(nxt)
+            if (c is None or n is None or n is c or old in folded or old in keep
+                    or (want and old.startswith(want))
+                    or project_key_for(c, self.tags) != project_key_for(n, self.tags)):
+                continue
+            ro, rn = self.lineage.recency(c), self.lineage.recency(n)
+            if rn[0] and rn[:2] > ro[:2]:
+                folded[old] = folded.get(n["id"], n["id"])
         self.folded = folded
         self.lineage.save()
 
