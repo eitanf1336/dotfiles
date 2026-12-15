@@ -1,0 +1,9 @@
+[Unit]
+Description=SurfStatus shorts reminder, every 4 hours by day while a problem is open
+
+[Timer]
+OnCalendar=*-*-* 09,13,17,21:00:00 Asia/Jerusalem
+Persistent=false
+
+[Install]
+WantedBy=timers.target
