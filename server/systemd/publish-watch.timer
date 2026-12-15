@@ -1,0 +1,9 @@
+[Unit]
+Description=SurfStatus shorts daily check at 23:00 Israel
+
+[Timer]
+OnCalendar=*-*-* 23:00:00 Asia/Jerusalem
+Persistent=true
+
+[Install]
+WantedBy=timers.target

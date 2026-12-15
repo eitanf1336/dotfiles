@@ -1,0 +1,8 @@
+[Unit]
+Description=SurfStatus shorts daily check (reports to the Surf Status group)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /home/eitan/code/MyProjects/SurfStatus/scripts/ops/publish-watch.py
