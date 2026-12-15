@@ -1,0 +1,13 @@
+[Unit]
+Description=Kolot live status (what the Knesset is broadcasting, refreshed every minute)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=/home/eitan/home/eitan/code/MyProjects/Kolot
+ExecStart=/usr/bin/python3 tools/fetch_live.py --loop 60
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target
