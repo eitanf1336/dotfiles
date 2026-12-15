@@ -2,6 +2,7 @@ import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
+import St from 'gi://St';
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
@@ -35,6 +36,7 @@ const UNMAX_KEY = 'unmaximize-terminal';
 const LAYER_NEXT_KEY = 'next-terminal-layer';
 const LAYER_PREV_KEY = 'previous-terminal-layer';
 const LAYER_NEW_KEY = 'new-terminal-layer';
+const BLANK_KEY = 'blank-terminal';
 
 // Grab-op flag that Mutter ORs into the op for unconstrained moves.
 const GRAB_OP_WINDOW_FLAG_UNCONSTRAINED = 1024;
@@ -185,6 +187,18 @@ export default class TerminalTilerExtension extends Extension {
             () => this._newLayer(this._keyMonitor())
         );
 
+        // Blank the terminal under the mouse pointer: cover it with its own
+        // background (image + tint, as Terminator paints it) and no text.
+        // Press again over it to bring the text back.
+        this._blanks = new Map();
+        Main.wm.addKeybinding(
+            BLANK_KEY,
+            this._settings,
+            Meta.KeyBindingFlags.IGNORE_AUTOREPEAT,
+            Shell.ActionMode.NORMAL,
+            () => this._onBlank()
+        );
+
         // A new window appeared — claim it if we asked for a terminal.
         global.display.connectObject(
             'window-created',
@@ -261,6 +275,10 @@ export default class TerminalTilerExtension extends Extension {
         Main.wm.removeKeybinding(LAYER_NEXT_KEY);
         Main.wm.removeKeybinding(LAYER_PREV_KEY);
         Main.wm.removeKeybinding(LAYER_NEW_KEY);
+        Main.wm.removeKeybinding(BLANK_KEY);
+        for (const win of [...this._blanks.keys()])
+            this._unblank(win);
+        this._blanks = null;
         global.display.disconnectObject(this);
         global.window_manager.disconnectObject(this);
         Main.layoutManager.disconnectObject(this);
@@ -1484,6 +1502,150 @@ export default class TerminalTilerExtension extends Extension {
     _isAlive(win) {
         // Still a managed, on-screen window (has a compositor actor).
         return !!(win && win.get_compositor_private());
+    }
+
+    // ---- Blank (Ctrl+Super+B) -------------------------------------------
+
+    // Topmost visible window on the active workspace whose frame holds the
+    // pointer. get_window_actors() is in stacking order, bottom first.
+    _windowUnderPointer() {
+        const [px, py] = global.get_pointer();
+        const ws = global.workspace_manager.get_active_workspace();
+        const actors = global.get_window_actors();
+        for (let i = actors.length - 1; i >= 0; i--) {
+            const win = actors[i].meta_window;
+            if (!win || win.minimized || !actors[i].visible)
+                continue;
+            if (!win.is_on_all_workspaces() && win.get_workspace() !== ws)
+                continue;
+            if (win.get_window_type() !== Meta.WindowType.NORMAL)
+                continue;
+            const r = win.get_frame_rect();
+            if (px >= r.x && px < r.x + r.width && py >= r.y && py < r.y + r.height)
+                return win;
+        }
+        return null;
+    }
+
+    // The default profile's background from Terminator's config, read fresh
+    // each time so the wallpaper rotation's current image is used.
+    _terminalBackground() {
+        const bg = {color: '#1e1e2e', darkness: 0.85, image: null};
+        try {
+            const path = GLib.build_filenamev([GLib.get_user_config_dir(), 'terminator', 'config']);
+            const [ok, bytes] = GLib.file_get_contents(path);
+            if (!ok)
+                return bg;
+            let section = '', profile = '';
+            for (const raw of new TextDecoder().decode(bytes).split('\n')) {
+                const line = raw.trim();
+                let m;
+                if ((m = line.match(/^\[([^\[\]]+)\]$/))) {
+                    section = m[1];
+                    profile = '';
+                    continue;
+                }
+                if ((m = line.match(/^\[\[([^\[\]]+)\]\]$/))) {
+                    profile = m[1];
+                    continue;
+                }
+                if (line.startsWith('['))
+                    continue;
+                if (section !== 'profiles' || profile !== 'default')
+                    continue;
+                m = line.match(/^(\w+)\s*=\s*"?([^"]*)"?$/);
+                if (!m)
+                    continue;
+                if (m[1] === 'background_color')
+                    bg.color = m[2];
+                else if (m[1] === 'background_darkness')
+                    bg.darkness = parseFloat(m[2]);
+                else if (m[1] === 'background_type')
+                    bg.type = m[2];
+                else if (m[1] === 'background_image')
+                    bg.image = m[2];
+            }
+        } catch (e) {
+            logError(e, 'Terminal Tiler: could not read the terminator config');
+        }
+        if (bg.type && bg.type !== 'image')
+            bg.image = null;
+        if (bg.image && !GLib.file_test(bg.image, GLib.FileTest.EXISTS))
+            bg.image = null;
+        if (!(bg.darkness >= 0 && bg.darkness <= 1))
+            bg.darkness = 0.85;
+        return bg;
+    }
+
+    _onBlank() {
+        const win = this._windowUnderPointer();
+        if (!win || !this._isTerminal(win))
+            return;
+        if (this._blanks.has(win)) {
+            this._unblank(win);
+            return;
+        }
+        const actor = win.get_compositor_private();
+        if (!actor)
+            return;
+
+        const bg = this._terminalBackground();
+        let style = 'background-color: black;';
+        if (bg.image) {
+            const uri = Gio.File.new_for_path(bg.image).get_uri();
+            style = `background-color: black; background-image: url("${uri}"); ` +
+                'background-size: cover; background-position: center;';
+        }
+        const box = new St.Widget({style, reactive: false});
+        // Terminator lays its background colour over the image at
+        // background_darkness opacity; do the same so it looks identical.
+        const tint = new St.Widget({
+            style: `background-color: ${bg.color};`,
+            opacity: Math.round((bg.image ? bg.darkness : 1) * 255),
+            reactive: false,
+        });
+        box.add_child(tint);
+        // A child of the window actor moves, stacks, minimises and closes
+        // with the window, so it can never end up over some other window.
+        actor.add_child(box);
+
+        const place = () => {
+            const f = win.get_frame_rect();
+            const b = win.get_buffer_rect();
+            box.set_position(f.x - b.x, f.y - b.y);
+            box.set_size(f.width, f.height);
+            tint.set_size(f.width, f.height);
+        };
+        place();
+        win.connectObject(
+            'size-changed', place,
+            'unmanaging', () => this._unblank(win),
+            this._blankOwner(win)
+        );
+        this._blanks.set(win, box);
+    }
+
+    // A separate owner object per blanked window, so unblanking disconnects
+    // only these handlers and leaves the tiler's own handlers on the window.
+    _blankOwner(win) {
+        if (!this._blankOwners)
+            this._blankOwners = new Map();
+        if (!this._blankOwners.has(win))
+            this._blankOwners.set(win, {});
+        return this._blankOwners.get(win);
+    }
+
+    _unblank(win) {
+        const box = this._blanks?.get(win);
+        if (!box)
+            return;
+        this._blanks.delete(win);
+        const owner = this._blankOwners?.get(win);
+        if (owner) {
+            win.disconnectObject(owner);
+            this._blankOwners.delete(win);
+        }
+        box.destroy();
     }
 
     _isTerminal(win) {

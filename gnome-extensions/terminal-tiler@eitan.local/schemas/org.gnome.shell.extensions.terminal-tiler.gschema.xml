@@ -69,6 +69,12 @@
       <description>Hides the visible layer and opens a fresh terminal as a new, empty layer after it.</description>
     </key>
 
+    <key name="blank-terminal" type="as">
+      <default><![CDATA[['<Super><Primary>b']]]></default>
+      <summary>Blank the terminal under the mouse pointer</summary>
+      <description>Covers the hovered terminal with its own background and no text; press again over it to show the text.</description>
+    </key>
+
     <key name="terminal-command" type="s">
       <default>'terminator'</default>
       <summary>Command used to launch a new terminal</summary>
