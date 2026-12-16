@@ -1,0 +1,9 @@
+[Unit]
+Description=The AI Games: one Short goes public every day at 19:00 (shorts 2 to 6, from 17 Dec 2026)
+
+[Timer]
+OnCalendar=*-*-* 19:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

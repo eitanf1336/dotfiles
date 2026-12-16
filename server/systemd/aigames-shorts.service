@@ -1,0 +1,10 @@
+[Unit]
+Description=The AI Games: publish the next queued Short (one a day)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/aigames_shorts/publish_next.sh
+TimeoutStartSec=3h
