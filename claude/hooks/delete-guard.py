@@ -7,11 +7,18 @@ Blocks, unless the command contains the literal marker  # I-CHECKED-DRY-RUN :
   - rclone sync / bisync / purge (a --dry-run passes)
   - git clean with -f together with -d or -x (wipes untracked data; -n passes)
   - rm -r / -rf aimed at a whole project root: ~, ~/code, ~/code/*, ~/code/*/* (also / and /home)
+  - any rm (recursive or not) of a path that is, sits inside, or contains a folder marked with a
+    NO-DELETE file (17 Dec 2026, after a disk cleanup deleted the SurfStatus shorts queue's videos).
+    The marker's text says what uses the folder and when it may go; its own override is the literal
+    `# NO-DELETE-CLEARED`, only after the condition written in it is met or Eitan said yes.
+    Checked on THIS machine's disk only, so `ssh other 'rm ...'` is not judged for markers.
 Tests: test-delete-guard.sh next to this file in ~/code/linux-setup/claude/hooks/.
 """
 import json, os, re, sys
 
 MARKER = "# I-CHECKED-DRY-RUN"
+CLEARED = "# NO-DELETE-CLEARED"
+NO_DELETE = ("NO-DELETE", "NO-DELETE.txt", "NO-DELETE.md")
 HOME = os.path.expanduser("~")
 TEXT_TOOLS = {"grep", "egrep", "fgrep", "rg", "ag", "ack", "echo", "printf", "cat", "less", "head", "tail",
               "sed", "awk", "man", "which", "type", "file", "wc", "jq", "diff"}
@@ -36,6 +43,7 @@ def split_top(cmd):
     return segs
 
 def block(what):
+    if MARKER in CMD: return   # his yes after a dry run clears the bulk rules, never a NO-DELETE
     sys.stderr.write(
         f"DELETE GUARD: blocked {what}.\n"
         "This can remove many files at once (an rsync --delete wiped 6 of 8 research folders on 15 Nov 2026).\n"
@@ -43,6 +51,40 @@ def block(what):
         "rclone --dry-run, git clean -n, or `du -sh`/`find | wc -l` of what rm would remove); "
         "2) show Eitan the exact delete count and paths; 3) get his explicit yes. "
         f"Only then rerun it with the marker `{MARKER}` at the end of the command. Never add the marker without his yes.\n")
+    sys.exit(2)
+
+def marker_in(d):
+    for n in NO_DELETE:
+        f = os.path.join(d, n)
+        if os.path.isfile(f): return f
+    return None
+
+def no_delete(target):
+    """The NO-DELETE file guarding TARGET: in it or any folder above it, or (for a folder) anywhere
+    below it within a few levels. None if unmarked."""
+    p = os.path.normpath(target)
+    d = p if os.path.isdir(p) else os.path.dirname(p)
+    while d and d != "/":
+        f = marker_in(d)
+        if f: return f
+        d = os.path.dirname(d)
+    if os.path.isdir(p) and not os.path.islink(p):
+        seen, root_depth = 0, p.rstrip("/").count("/")
+        for root, dirs, files in os.walk(p):
+            for n in NO_DELETE:
+                if n in files: return os.path.join(root, n)
+            seen += len(dirs) + len(files)
+            if root.count("/") - root_depth >= 5 or seen > 50000: dirs[:] = []
+    return None
+
+def block_marked(f):
+    try: why = open(f, errors="replace").read(1500).strip()
+    except Exception: why = "(unreadable)"
+    sys.stderr.write(
+        f"DELETE GUARD: blocked, this path is marked NO-DELETE by {f}:\n\n{why}\n\n"
+        "Something depends on it. Delete it only if the condition written above is met, or Eitan "
+        f"explicitly said yes to deleting THIS path after seeing that note. Then rerun with `{CLEARED}` "
+        "at the end of the command. Otherwise free space or clean up somewhere else.\n")
     sys.exit(2)
 
 def is_dry(seg):
@@ -60,7 +102,7 @@ def protected(path):
         return len(p[len(HOME) + 6:].split("/")) <= 2
     return False
 
-def check(cmd, cwd, depth=0):
+def check(cmd, cwd, depth=0, remote=False):
     for seg in split_top(cmd):
         s = seg.replace("'", " ").replace('"', " ").strip()
         if not s: continue
@@ -68,7 +110,8 @@ def check(cmd, cwd, depth=0):
         if os.path.basename(toks[0]) in RUNNERS and depth < 3:
             # ssh host 'cmd', bash -c "cmd": the quoted part is a command of its own; judge it as one
             for a, b in QUOTED.findall(seg):
-                check(a or b, HOME if os.path.basename(toks[0]) == "ssh" else cwd, depth + 1)
+                ssh = os.path.basename(toks[0]) == "ssh"
+                check(a or b, HOME if ssh else cwd, depth + 1, remote or ssh)
             s = QUOTED.sub(" ", seg).strip()
             toks = s.split()
             if not toks: continue
@@ -102,6 +145,13 @@ def check(cmd, cwd, depth=0):
                 if opts and a.startswith("-") and len(a) > 1:
                     rec |= "r" in a or "R" in a; continue
                 targets.append(a)
+            for t in targets:
+                if remote or CLEARED in CMD: break
+                t2 = os.path.expanduser(t.replace("${HOME}", HOME).replace("$HOME", HOME))
+                if "$" in t2: continue
+                if not t2.startswith("/"): t2 = os.path.join(cwd, t2)
+                f = no_delete(t2)
+                if f: block_marked(f)
             if not rec: continue
             for t in targets:
                 t = t.replace("${HOME}", HOME).replace("$HOME", HOME)
@@ -117,8 +167,8 @@ except Exception:
     sys.exit(0)
 if data.get("tool_name") != "Bash":
     sys.exit(0)
-cmd = (data.get("tool_input") or {}).get("command") or ""
-if MARKER in cmd or not re.search(r"\b(rsync|rclone|rm|clean)\b|--del", cmd):
+cmd = CMD = (data.get("tool_input") or {}).get("command") or ""
+if not re.search(r"\b(rsync|rclone|rm|clean)\b|--del", cmd):
     sys.exit(0)
 check(cmd, data.get("cwd") or os.getcwd())
 sys.exit(0)

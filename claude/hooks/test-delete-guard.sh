@@ -63,6 +63,18 @@ run 2 /tmp "ssh laptop 'cd ~/code/MyProjects && rm -rf *'"
 run 0 /tmp "ssh laptop 'cd ~/code/MyProjects/App/sub && rm -rf build'"
 run 2 $H 'bash -c "echo hi; rsync -a --delete a/ b/"'
 run 0 $H 'ssh server "grep -c rclone\ sync ~/bin/* ; ls"'
+# NO-DELETE markers (17 Dec 2026): a marked folder, anything inside it and anything containing it
+N=$(mktemp -d); mkdir -p "$N/keep/sub" "$N/free"; echo "Can be deleted when: never" > "$N/keep/NO-DELETE"; touch "$N/keep/sub/a.mp4" "$N/free/b"
+run 2 $H "rm -rf $N/keep"
+run 2 $H "rm $N/keep/sub/a.mp4"
+run 2 "$N/keep/sub" 'rm -f *.mp4'
+run 2 $H "rm -rf $N"
+run 2 $H "rm -rf $N # I-CHECKED-DRY-RUN"
+run 0 $H "rm -rf $N/keep # NO-DELETE-CLEARED"
+run 0 $H "rm -rf $N/free"
+run 0 $H "ssh server 'rm -rf $N/keep'"
+run 0 $H "grep -r NO-DELETE $N"
+rm -rf "$N" # NO-DELETE-CLEARED
 # non-Bash tool and broken input pass
 echo '{"tool_name":"Read","tool_input":{"file_path":"/x"}}' | python3 "$G" && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL non-bash"; }
 echo 'not json' | python3 "$G" && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL bad json"; }
