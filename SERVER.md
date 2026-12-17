@@ -65,6 +65,11 @@ Eitan has two Linux machines on one Tailscale network:
   unit 20 min before every SpaceX T-0: headless Chrome (Iris Xe, ANGLE gl-egl) films the live Apeirion page, `edit.py` cuts an
   X post package, rsynced to the laptop `~/Videos/Launch Posts/`. One Chrome at a time; never posts. Code in
   `apeirion-client/scripts/live-timelapse/` (dist copy at `apeirion-client/dist`), data `~/launch-recorder-data/`.
+- Group finder (17 Dec 2026): `groupfinder.timer` starts or resumes `groupfinder.service` at 02:00, which runs
+  `Advertising/tools/groupfinder/groupfinder.py run -j 6`: Sonnet agents with web search list communities where a
+  FocusRace post is ALLOWED by their rules (quoted), worldwide, deduplicated, links checked against what the agent
+  actually saw. Builds a list only, never joins or posts. Data `~/.local/share/groupfinder/` (groups.db, groups.csv,
+  run.log; never rsync over it), `python3 groupfinder.py status` there. Exits when the queue is empty.
 - Shorts auto-publisher (10 Dec 2026): `advertising-publish.timer` runs `Advertising/bin/adv publish-tick` every 10 min
   for SurfStatus, FocusRace and Apeirion: reads `release <name>` from HIS messages in each project's group, then posts
   released videos once a day to every connected platform. `live = false` in each `projects/<key>/publish.toml` until he

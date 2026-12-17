@@ -1,0 +1,12 @@
+[Unit]
+Description=FocusRace group finder: builds the worldwide community list (never posts)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=PATH=%h/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+WorkingDirectory=%h/code/MyProjects/Advertising/tools/groupfinder
+ExecStart=/usr/bin/python3 groupfinder.py run -j 6
+Restart=on-failure
+RestartSec=120

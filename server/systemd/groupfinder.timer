@@ -1,0 +1,9 @@
+[Unit]
+Description=Start (or resume) the FocusRace group finder at 02:00
+
+[Timer]
+OnCalendar=*-*-* 02:00:00
+Unit=groupfinder.service
+
+[Install]
+WantedBy=timers.target
