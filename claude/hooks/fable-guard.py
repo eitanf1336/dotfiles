@@ -124,7 +124,20 @@ def main():
                                                      "additionalContext": MSG}}))
         return
 
+    # The chat's current model: the payload if it says, else what the status line saw
+    # last (follows /model within seconds), else the newest reply in the transcript.
+    # The transcript alone is wrong right after a /model switch (17 Dec: an Opus chat
+    # was blocked because its last reply was still Fable).
     if not model:
+        try:
+            live = os.path.join(STATE, "live-" + sid)
+            tp = p.get("transcript_path") or ""
+            if os.path.isfile(live) and (not os.path.isfile(tp)
+                                         or os.path.getmtime(live) >= os.path.getmtime(tp) - 5):
+                model = open(live).read().strip()
+        except OSError:
+            model = ""
+    if not model and ev == "PreToolUse":
         model = transcript_model(p.get("transcript_path") or "")
     if not model:
         try:
