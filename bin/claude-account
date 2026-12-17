@@ -49,6 +49,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -217,6 +218,64 @@ def set_token_override(name):
     else:
         with contextlib.suppress(OSError):
             os.remove(TOKEN_ACTIVE)
+
+
+def move_open_chats():
+    """A token switch only reaches processes started after it: the env is read
+    at startup. Open background chats, and the daemon's pre-warmed spares that
+    the next `--bg --resume` claims, keep billing the old login until they
+    restart (18 Dec 2026: the server stayed on a 100% eitan after `use eden`).
+    So restart the daemon (workers kept) to drop its old spares, then restart
+    every idle chat nobody is attached to. Busy or attached ones are listed."""
+    if not shutil.which("claude"):
+        return
+    try:
+        r = subprocess.run(["claude", "agents", "--json"], capture_output=True,
+                           text=True, timeout=30)
+        d = json.loads(r.stdout or "[]")
+    except Exception as e:
+        info(f"{YEL}Could not list open chats ({e}); restart them by hand.{RST}")
+        return
+    agents = d if isinstance(d, list) else d.get("agents", [])
+    live = [a for a in agents if a.get("pid") and a.get("id") and a.get("sessionId")]
+    try:
+        ps = subprocess.run(["ps", "-eo", "args="], capture_output=True, text=True).stdout
+    except OSError:
+        ps = ""
+    attached = {ln.split()[-1] for ln in ps.splitlines()
+                if ln.startswith("claude attach ") and len(ln.split()) == 3}
+    movable, left = [], []
+    for a in live:
+        name = a.get("name") or a["id"]
+        if a["id"] in attached:
+            left.append(f"{name} (open in a terminal)")
+        elif a.get("status") != "idle":
+            left.append(f"{name} (busy)")
+        else:
+            movable.append(a)
+    subprocess.run(["claude", "daemon", "stop", "--any", "--keep-workers"],
+                   capture_output=True, timeout=60)
+    for a in movable:
+        name = a.get("name") or a["id"]
+        subprocess.run(["claude", "stop", a["id"]], capture_output=True, timeout=60)
+        cwd = a.get("cwd") if os.path.isdir(a.get("cwd") or "") else HOME
+        with tempfile.TemporaryFile() as out:
+            p = subprocess.Popen(["claude", "--bg", "--resume", a["sessionId"]], cwd=cwd,
+                                 stdout=out, stderr=subprocess.STDOUT,
+                                 stdin=subprocess.DEVNULL, start_new_session=True)
+            ok = False
+            for _ in range(600):
+                out.seek(0)
+                if re.search(rb"backgrounded\W+[0-9a-f]{8}", out.read()):
+                    ok = True
+                    break
+                if p.poll() is not None:
+                    break
+                time.sleep(0.1)
+        info(f"  {GRN}moved{RST} {name}" if ok else
+             f"  {RED}could not restart{RST} {name}: claude --bg --resume {a['sessionId']}")
+    for s in left:
+        info(f"  {YEL}still on the old login until it restarts:{RST} {s}")
 
 
 def active_name():
@@ -833,7 +892,8 @@ def cmd_use(args):
         set_token_override(name)
         m = read_json(os.path.join(LONG_TOKENS, name + ".json"), {}) or {}
         info(f"{GRN}Switched to {BLD}{name}{RST}{GRN} - {m.get('email') or '?'} (token account){RST}")
-        info(f"{DIM}New chats bill it. Chats already open stay on the old login until they restart.{RST}")
+        info(f"{DIM}Moving open chats over (a token is only read when a chat starts)...{RST}")
+        move_open_chats()
         return 0
     if name not in profiles():
         die(f"{RED}No saved account called {name!r}.{RST}\nSaved: "
@@ -846,6 +906,7 @@ def cmd_use(args):
         was = token_active()
         set_token_override(None)
         info(f"{DIM}Token account '{was}' switched off: new chats use the saved login again.{RST}")
+        move_open_chats()
         if cur == name:
             info(f"{GRN}Switched to {BLD}{name}{RST}")
             return 0
