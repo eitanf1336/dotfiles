@@ -4,7 +4,31 @@
 # both directions (newer file wins). Run every 5 min by server-claude-sync.timer.
 ssh -o ConnectTimeout=8 server true 2>/dev/null || exit 0
 R="rsync -a --timeout=60"
-$R -L ~/.claude/CLAUDE.md ~/.claude/statusline.sh ~/.claude/settings.json server:.claude/
+$R -L ~/.claude/CLAUDE.md ~/.claude/statusline.sh server:.claude/
+# settings.json: the laptop's copy wins, EXCEPT the server's own token account (`claude-account use
+# eden` there puts CLAUDE_CODE_OAUTH_TOKEN in its env). Copying it over blindly undid that switch
+# every 5 min and left every server Claude on an exhausted login (18 Dec 2026).
+$R -L ~/.claude/settings.json server:.claude/settings.json.from-laptop
+ssh -o ConnectTimeout=8 server python3 - <<'PY'
+import json, os
+home = os.path.expanduser("~/.claude")
+new = os.path.join(home, "settings.json.from-laptop")
+d = json.load(open(new))
+try:
+    name = open(os.path.join(home, "accounts/.token-active")).read().strip()
+    tok = json.load(open(os.path.join(home, "accounts/.long-tokens", name + ".json")))["token"] if name else None
+except (OSError, ValueError, KeyError):
+    tok = None
+if tok:
+    d.setdefault("env", {})["CLAUDE_CODE_OAUTH_TOKEN"] = tok
+mode = 0o600 if tok else 0o664
+tmp = os.path.join(home, "settings.json.sync-tmp")
+with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode), "w") as f:
+    f.write(json.dumps(d, indent=2) + "\n")
+os.chmod(tmp, mode)
+os.replace(tmp, os.path.join(home, "settings.json"))
+os.remove(new)
+PY
 # Skills/commands/prompts mirror the laptop exactly (--delete), but since 15 Nov 2026 every file the
 # mirror removes or replaces on the server is kept there in ~/.local/state/server-claude-sync/replaced/<date>/,
 # and a near-empty skills dir here (a wipe, a bad restore) is never mirrored over the server's copy.
