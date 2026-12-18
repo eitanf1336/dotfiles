@@ -107,6 +107,75 @@ def read_eden():
     return float(u)
 
 
+# ---- swap safety: back up every login first, then prove the move ------
+CHECK_PY = r"""
+import json, os, subprocess, hashlib
+H = os.path.expanduser('~'); A = H + '/.claude/accounts'
+def rj(p):
+    try: return json.load(open(p))
+    except Exception: return {}
+def sha(p):
+    try: return hashlib.sha256(open(p, 'rb').read()).hexdigest()[:12]
+    except Exception: return None
+try:
+    st = json.loads(subprocess.run([H + '/.local/bin/claude', 'auth', 'status', '--json'],
+                    capture_output=True, text=True, timeout=40).stdout)
+except Exception:
+    st = {}
+envtok = (rj(H + '/.claude/settings.json').get('env') or {}).get('CLAUDE_CODE_OAUTH_TOKEN')
+toks = {n[:-5]: rj(A + '/.long-tokens/' + n).get('token') for n in os.listdir(A + '/.long-tokens') if n.endswith('.json')}
+slot = rj(A + '/OLD/credentials.json').get('claudeAiOauth') or {}
+print(json.dumps({'email': st.get('email'), 'method': st.get('authMethod'),
+    'env_token_of': next((n for n, t in toks.items() if t and t == envtok), 'none' if not envtok else 'unknown'),
+    'old_long_token': sha(A + '/.long-tokens/OLD.json'),
+    'old_slot_ok': bool(slot.get('accessToken') and slot.get('refreshToken')) if os.path.isdir(A + '/OLD') else None}))
+"""
+
+
+def _on(machine, cmd, timeout=90):
+    full = cmd if machine == "server" else ["ssh", "-o", "ConnectTimeout=15", "laptop"] + [
+        " ".join("'" + c.replace("'", "'\\''") + "'" for c in cmd)]
+    return subprocess.run(full, capture_output=True, text=True, timeout=timeout)
+
+
+def backup_logins(new):
+    """Copy ~/.claude/accounts + the live login + settings on BOTH machines before
+    the swap touches anything, so no login can be lost or overwritten for good."""
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    out = {}
+    for m in ("server", "laptop"):
+        sh = (f"d=~/.local/state/eden-guard/login-backup-{ts}; mkdir -p $d && chmod 700 $d && "
+              "cp -a ~/.claude/accounts $d/ && cp -a ~/.claude/.credentials.json ~/.claude/settings.json $d/ 2>/dev/null; "
+              "ls $d/accounts >/dev/null && echo ok")
+        try:
+            r = _on(m, ["bash", "-c", sh])
+            out[m] = "ok" if "ok" in r.stdout else f"FAILED {r.stderr.strip()[:80]}"
+        except Exception as e:
+            out[m] = f"FAILED {e}"
+    return out
+
+
+def verify_swap(was, new):
+    """Ask each machine who it now bills, and check the old login is untouched."""
+    want = rj(os.path.join(TOKDIR, new + ".json"), {}).get("email") or \
+        rj(os.path.join(HOME, ".claude/accounts", new, "meta.json"), {}).get("email")
+    lines = []
+    for m in ("server", "laptop"):
+        try:
+            r = _on(m, ["python3", "-c", CHECK_PY.replace("OLD", was)])
+            d = json.loads(r.stdout.strip().splitlines()[-1])
+        except Exception as e:
+            lines.append(f"{m}: could not check ({e})")
+            continue
+        good = d.get("email") == want and d.get("env_token_of") in ("none", new)
+        keep = d.get("old_long_token") is not None or d.get("old_slot_ok")
+        lines.append(f"{m}: {'OK on ' + new if good else 'NOT MOVED'} ({d.get('email')}, "
+                     f"env token {d.get('env_token_of')}); {was} login "
+                     f"{'kept' if keep else 'MISSING'} (long token {d.get('old_long_token')}, "
+                     f"slot ok {d.get('old_slot_ok')})")
+    return " | ".join(lines)
+
+
 # ---- local actions -----------------------------------------------------
 def agents():
     try:
@@ -352,6 +421,8 @@ def tick():
             # then keep guarding that login with the follow-up threshold/time.
             new, was = st.pop("swap_to"), acct()
             log(f"{was} at {u*100:.0f}% -> SWAP to {new}")
+            bk = backup_logins(new)
+            log(f"login backups: {bk}")
             res = []
             for cmd in ([os.path.join(HOME, ".local/bin/claude-account"), "use", new, "--force"],
                         ["ssh", "-o", "ConnectTimeout=15", "laptop",
@@ -362,6 +433,8 @@ def tick():
                 except Exception as e:
                     res.append(f"failed: {e}")
             log(f"swap results server={res[0]} laptop={res[1]}")
+            ver = verify_swap(was, new)
+            log(f"swap verify: {ver}")
             st["account"] = new
             st["at"] = float(st.pop("then_at", 80))
             if st.get("then_until"):
@@ -370,7 +443,7 @@ def tick():
             wj(STATE, st)
             wa(f"[eden-guard] {was} reached {u*100:.0f}% used, so both machines moved to {new} "
                f"(server {res[0]}, laptop {res[1]}). Now pausing everything only if {new} hits "
-               f"{st['at']:.0f}% before {until_dt(st).strftime('%H:%M')}.")
+               f"{st['at']:.0f}% before {until_dt(st).strftime('%H:%M')}.\n\nCheck: {ver}")
             return
         if u * 100 >= st["at"]:
             log(f"{acct()} at {u*100:.0f}% -> WARN")
@@ -450,6 +523,8 @@ def main():
             print("released, resuming")
         else:
             print("released (nothing restarted)")
+    elif cmd == "verify":
+        print(verify_swap(opt("--was", "eden"), opt("--now", acct())))
     elif cmd == "resume":
         both("resume", "now")
     elif cmd == "stop":
