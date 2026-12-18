@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+"""eden-guard: pause every Claude on the server AND the laptop once the eden
+login's weekly quota is nearly spent, and keep them paused until a set time.
+
+  eden-guard start [--at 90] [--until 10:00]   arm it (server; installs a 1-min timer)
+  eden-guard status                            phase, last reading, what it did
+  eden-guard release [--resume]                lift the hold now (his say); --resume
+                                               also brings the paused chats back
+  eden-guard stop                              disarm, remove the timer
+  eden-guard tick                              one round (the timer runs this)
+  eden-guard local warn|stop|hold|resume       act on THIS machine only (server
+                                               calls it on the laptop over ssh)
+
+Phases: armed -> (eden weekly used >= AT%) warned: every live chat on both
+machines is told what is happening -> 60 s later stopped: background chats get
+`claude stop` (recorded for claude-resume), headless claude processes are
+TERMed and the systemd service that spawned them is stopped -> holding: every
+minute anything that started again is stopped again -> at UNTIL the hold lifts
+(no auto-resume) and he gets a WhatsApp. Never touched: the WhatsApp bot and
+wa-monitor (so he can still say "release"), and the courier this script runs.
+
+Reading: one 1-token Haiku call with the eden long token; the
+anthropic-ratelimit-unified-7d-utilization response header is the weekly use.
+(The free usage endpoint 429s for long stretches.)
+"""
+import json, os, signal, subprocess, sys, time, urllib.request, urllib.error
+from datetime import datetime, timedelta
+
+HOME = os.path.expanduser("~")
+DIR = os.path.join(HOME, ".local/state/eden-guard")
+STATE = os.path.join(DIR, "state.json")
+LOG = os.path.join(DIR, "log")
+COURIER_LOG = os.path.join(DIR, "courier.log")
+TOKEN_FILE = os.path.join(HOME, ".claude/accounts/.long-tokens/eden.json")
+PAUSED_FILE = os.path.join(HOME, ".local/state/claude-pause/paused.json")
+CLAUDE = os.path.join(HOME, ".local/bin/claude")
+BRIDGE = "http://localhost:8080/api/send"
+MY_CLAUDE = "120363410856554324@g.us"
+EXEMPT_UNITS = ("claude-whatsapp.service", "claude-whatsapp-monitor.service",
+                "eden-guard.service", "whatsapp-bridge.service")
+MARK = "EDEN_GUARD_COURIER"
+
+
+def log(msg):
+    os.makedirs(DIR, exist_ok=True)
+    with open(LOG, "a") as fh:
+        fh.write(f"{datetime.now().isoformat(timespec='seconds')} {msg}\n")
+
+
+def rj(path, default):
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return default
+
+
+def wj(path, obj):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(obj, fh, indent=1)
+    os.replace(tmp, path)
+
+
+def wa(text):
+    try:
+        req = urllib.request.Request(BRIDGE, data=json.dumps(
+            {"recipient": MY_CLAUDE, "message": text, "store_local": True}).encode(),
+            headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=20).read()
+        log(f"wa sent: {text[:80]!r}")
+    except Exception as e:
+        log(f"wa FAILED: {e}")
+
+
+# ---- reading -----------------------------------------------------------
+def read_eden():
+    tok = rj(TOKEN_FILE, {}).get("token")
+    if not tok:
+        raise RuntimeError("no eden token")
+    body = {"model": "claude-haiku-5-5", "max_tokens": 1,
+            "system": "You are Claude Code, Anthropic's official CLI for Claude.",
+            "messages": [{"role": "user", "content": "hi"}]}
+    req = urllib.request.Request("https://api.anthropic.com/v1/messages",
+        data=json.dumps(body).encode(), headers={
+            "Authorization": "Bearer " + tok, "anthropic-beta": "oauth-2025-04-20",
+            "anthropic-version": "2023-06-01", "content-type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            h = r.headers
+    except urllib.error.HTTPError as e:
+        h = e.headers          # a 429 at the limit still carries the headers
+    u = h.get("anthropic-ratelimit-unified-7d-utilization")
+    if u is None:
+        if (h.get("anthropic-ratelimit-unified-7d-status") or "") == "rejected":
+            return 1.0
+        raise RuntimeError("no 7d header")
+    return float(u)
+
+
+# ---- local actions -----------------------------------------------------
+def agents():
+    try:
+        out = subprocess.run([CLAUDE, "agents", "--json"], capture_output=True,
+                             text=True, timeout=60)
+        d = json.loads(out.stdout or "[]")
+        return d if isinstance(d, list) else []
+    except Exception:
+        return []
+
+
+def alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except Exception:
+        return False
+
+
+def unit_of(pid):
+    try:
+        cg = open(f"/proc/{pid}/cgroup").read().strip().split("/")[-1]
+        return cg
+    except OSError:
+        return ""
+
+
+def environ_has(pid, s):
+    try:
+        return s.encode() in open(f"/proc/{pid}/environ", "rb").read()
+    except OSError:
+        return False
+
+
+def exempt(pid):
+    if environ_has(pid, MARK):
+        return True
+    u = unit_of(pid)
+    return u in EXEMPT_UNITS
+
+
+def live_targets():
+    out = []
+    for a in agents():
+        ident = str(a.get("id") or "")
+        if ident.startswith("agent-") or a.get("parentSessionId"):
+            continue
+        if a.get("state") == "done":
+            continue
+        working = a.get("state") == "working"
+        if not (working or (a.get("pid") and alive(a["pid"]))):
+            continue
+        if a.get("pid") and exempt(a["pid"]):
+            continue
+        out.append(a)
+    return out
+
+
+def headless_pids():
+    """Every real `claude` CLI process that is not a daemon/spare/attach
+    helper and not exempt: the -p workers bots and services spawn."""
+    pids = []
+    for p in os.listdir("/proc"):
+        if not p.isdigit() or int(p) == os.getpid():
+            continue
+        try:
+            argv = open(f"/proc/{p}/cmdline", "rb").read().split(b"\0")
+        except OSError:
+            continue
+        argv = [x.decode(errors="replace") for x in argv if x]
+        if not argv or os.path.basename(argv[0]) != "claude":
+            continue
+        rest = argv[1:]
+        if rest and rest[0] in ("bg-pty-host", "bg-spare", "attach", "daemon",
+                                   "agents", "stop", "--bg-spare"):
+            continue
+        if any(x.startswith("--bg-") for x in rest[:2]):
+            continue
+        if exempt(int(p)):
+            continue
+        pids.append(int(p))
+    return pids
+
+
+def remember(targets):
+    kept = rj(PAUSED_FILE, {"paused": []})
+    known = {p.get("sessionId") for p in kept.get("paused", [])}
+    for a in targets:
+        sid = a.get("sessionId")
+        if sid and sid not in known and a.get("id"):
+            kept.setdefault("paused", []).append({
+                "sessionId": sid, "short": a.get("id"), "cwd": a.get("cwd") or HOME,
+                "name": a.get("name"),
+                "state": "working" if a.get("state") == "working" else "idle",
+                "reason": "eden-guard", "at": datetime.now().isoformat(timespec="seconds")})
+            known.add(sid)
+    wj(PAUSED_FILE, kept)
+
+
+def courier(targets, text):
+    names = [a.get("name") or a.get("id") for a in targets if a.get("name") or a.get("id")]
+    if not names:
+        return
+    listed = "\n".join(f"   - {n}" for n in names)
+    prompt = ("You are a courier. Do exactly this, then stop.\n1. Call ListAgents.\n"
+              f"2. Send the message below with SendMessage to each of these sessions, "
+              f"`to` set to the name exactly as written:\n{listed}\n"
+              "   If a name is ambiguous, retry as `name [ref]` with the ref ListAgents printed. "
+              "Skip names not in the listing, subagents, and yourself.\n"
+              "3. Send the text between BEGIN and END verbatim.\n"
+              "4. Reply with one line: how many you sent.\nDo nothing else.\n"
+              "---BEGIN MESSAGE---\n" + text + "\n---END MESSAGE---\n")
+    env = dict(os.environ, **{MARK: "1"})
+    tok = rj(TOKEN_FILE, {}).get("token")
+    if tok:
+        env["CLAUDE_CODE_OAUTH_TOKEN"] = tok   # laptop logins are at 99%
+    os.makedirs(DIR, exist_ok=True)
+    with open(COURIER_LOG, "a") as fh:
+        fh.write(f"\n=== {datetime.now().isoformat(timespec='seconds')} -> {names}\n")
+        fh.flush()
+        p = subprocess.Popen([CLAUDE, "-p", "--model", "haiku",
+                              "--allowedTools", "ListAgents,SendMessage"],
+                             stdin=subprocess.PIPE, stdout=fh, stderr=fh, cwd=HOME,
+                             env=env, start_new_session=True)
+        p.stdin.write(prompt.encode())
+        p.stdin.close()
+    log(f"courier -> {len(names)} session(s)")
+
+
+def stop_everything(record):
+    st = rj(STATE, {})
+    targets = live_targets()
+    if record:
+        remember(targets)
+    n_bg = 0
+    for a in targets:
+        if a.get("id") and a.get("kind") != "interactive":
+            subprocess.run([CLAUDE, "stop", a["id"]], capture_output=True, timeout=30)
+            n_bg += 1
+    units, n_kill = set(), 0
+    for pid in headless_pids():
+        u = unit_of(pid)
+        if u.endswith(".service") and u not in EXEMPT_UNITS:
+            units.add(u)
+        try:
+            os.kill(pid, signal.SIGTERM)
+            n_kill += 1
+        except OSError:
+            pass
+    for u in units:
+        subprocess.run(["systemctl", "--user", "stop", u], capture_output=True, timeout=60)
+    if units:
+        st.setdefault("stopped_units", [])
+        st["stopped_units"] = sorted(set(st["stopped_units"]) | units)
+        wj(STATE, st)
+    if n_bg or n_kill or units:
+        log(f"stopped {n_bg} bg chat(s), TERMed {n_kill} headless, units {sorted(units)}")
+    time.sleep(5)
+    for pid in headless_pids():           # forcefully, as asked
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    return n_bg + n_kill
+
+
+def local(action, until):
+    if action == "warn":
+        courier(live_targets(),
+                "EDEN-GUARD: the eden Claude login has hit 90% of its weekly quota. "
+                "Eitan asked for EVERY Claude on the server and the laptop to pause until "
+                f"{until} unless he says otherwise. You will be force-stopped in about 1 minute. "
+                "Save your state now: write down where you are and what is next (in your "
+                "notes / handoff file), stop launching new work, and end your turn. "
+                "You will be resumed later in this same session.")
+    elif action in ("stop", "hold"):
+        print(stop_everything(record=(action == "stop")))
+    elif action == "list":
+        for a in live_targets():
+            print("chat", a.get("id"), a.get("kind"), a.get("state"), a.get("name"))
+        for pid in headless_pids():
+            print("proc", pid, unit_of(pid))
+    elif action == "resume":
+        st = rj(STATE, {})
+        for u in st.get("stopped_units", []):
+            subprocess.run(["systemctl", "--user", "start", u], capture_output=True)
+        subprocess.Popen([os.path.join(HOME, ".local/bin/claude-resume")],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True,
+                         env=dict(os.environ, CLAUDE_RESUME_PROMPT=
+                                  "EDEN-GUARD: the pause is over, Eitan let you continue. "
+                                  "Carry on where you were stopped."))
+        st["stopped_units"] = []
+        wj(STATE, st)
+
+
+def both(action, until):
+    local(action, until)
+    try:
+        subprocess.run(["ssh", "-o", "ConnectTimeout=15", "laptop",
+                        f"~/.local/bin/eden-guard local {action} --until '{until}'"],
+                       capture_output=True, timeout=180)
+    except Exception as e:
+        log(f"laptop {action} failed: {e}")
+
+
+# ---- the loop (server) -------------------------------------------------
+def until_dt(st):
+    return datetime.fromisoformat(st["until"])
+
+
+def tick():
+    st = rj(STATE, None)
+    if not st or st.get("phase") in (None, "done"):
+        return
+    now = datetime.now()
+    end = until_dt(st)
+    label = end.strftime("%H:%M")
+    ph = st["phase"]
+    if ph == "armed":
+        if now >= end:
+            st["phase"] = "done"
+            wj(STATE, st)
+            log("window over, never fired")
+            wa("[eden-guard] It's 10:00 and eden never got down to 10% left "
+               f"(last reading {st.get('last', '?')}% used), so nothing was paused. Guard is off now.")
+            disable()
+            return
+        last_t = st.get("last_t", 0)
+        gap = 60 if st.get("last", 0) >= 85 else 180
+        if time.time() - last_t < gap - 5:
+            return
+        try:
+            u = read_eden()
+        except Exception as e:
+            log(f"read failed: {e}")
+            return
+        st["last"], st["last_t"] = round(u * 100), time.time()
+        wj(STATE, st)
+        if u * 100 >= st["at"]:
+            log(f"eden at {u*100:.0f}% -> WARN")
+            st["phase"], st["warned_at"] = "warned", time.time()
+            wj(STATE, st)
+            both("warn", label)
+            wa(f"[eden-guard] Eden is at {u*100:.0f}% used (10% left). Told every Claude on "
+               f"the server and laptop to save and stop; force-stopping them in 1 minute and "
+               f"holding them until {label}. Say \"eden release\" to let them run sooner.")
+    elif ph == "warned":
+        if time.time() - st["warned_at"] >= 60:
+            st["phase"] = "holding"
+            wj(STATE, st)
+            both("stop", label)
+            log("forced stop done, holding")
+    elif ph == "holding":
+        if now >= end:
+            st["phase"] = "done"
+            wj(STATE, st)
+            log("hold lifted at end time")
+            wa(f"[eden-guard] It's {label}: the hold is lifted. The paused chats are NOT "
+               "restarted on their own. Say \"eden resume\" and I bring them all back "
+               "(claude-resume on both machines, plus the stopped services).")
+            disable()
+            return
+        both("hold", label)
+
+
+def disable():
+    subprocess.run(["systemctl", "--user", "disable", "--now", "eden-guard.timer"],
+                   capture_output=True)
+
+
+def install(st):
+    ud = os.path.join(HOME, ".config/systemd/user")
+    os.makedirs(ud, exist_ok=True)
+    me = os.path.realpath(sys.argv[0])
+    with open(os.path.join(ud, "eden-guard.service"), "w") as fh:
+        fh.write(f"[Unit]\nDescription=eden-guard tick\n[Service]\nType=oneshot\n"
+                 f"KillMode=process\nExecStart={me} tick\n")
+    with open(os.path.join(ud, "eden-guard.timer"), "w") as fh:
+        fh.write("[Unit]\nDescription=eden-guard every minute\n[Timer]\n"
+                 "OnBootSec=1min\nOnUnitActiveSec=1min\nAccuracySec=5s\n"
+                 "[Install]\nWantedBy=timers.target\n")
+    subprocess.run(["systemctl", "--user", "daemon-reload"])
+    subprocess.run(["systemctl", "--user", "enable", "--now", "eden-guard.timer"])
+
+
+def main():
+    a = sys.argv[1:]
+    opt = lambda k, d: a[a.index(k) + 1] if k in a else d
+    cmd = a[0] if a else "status"
+    if cmd == "local":
+        local(a[1], opt("--until", "10:00"))
+    elif cmd == "tick":
+        tick()
+    elif cmd == "start":
+        hh, mm = map(int, opt("--until", "10:00").split(":"))
+        now = datetime.now()
+        end = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if end <= now:
+            end += timedelta(days=1)
+        st = {"phase": "armed", "at": float(opt("--at", "90")),
+              "until": end.isoformat(), "started": now.isoformat(timespec="seconds")}
+        wj(STATE, st)
+        install(st)
+        log(f"armed: fire at {st['at']}% used, hold until {st['until']}")
+        print(json.dumps(st, indent=1))
+    elif cmd == "release":
+        st = rj(STATE, {})
+        st["phase"] = "done"
+        wj(STATE, st)
+        disable()
+        log("released by him")
+        if "--resume" in a:
+            both("resume", "now")
+            print("released, resuming")
+        else:
+            print("released (nothing restarted)")
+    elif cmd == "resume":
+        both("resume", "now")
+    elif cmd == "stop":
+        st = rj(STATE, {})
+        st["phase"] = "done"
+        wj(STATE, st)
+        disable()
+        print("disarmed")
+    else:
+        print(json.dumps(rj(STATE, {}), indent=1))
+        try:
+            print(open(LOG).read()[-1500:])
+        except OSError:
+            pass
+
+
+if __name__ == "__main__":
+    main()
