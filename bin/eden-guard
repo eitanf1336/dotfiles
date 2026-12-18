@@ -2,7 +2,7 @@
 """eden-guard: pause every Claude on the server AND the laptop once the eden
 login's weekly quota is nearly spent, and keep them paused until a set time.
 
-  eden-guard start [--at 90] [--until 10:00]   arm it (server; installs a 1-min timer)
+  eden-guard start [--at 90] [--until 10:00] [--account eden]   arm it (server; installs a 1-min timer)
   eden-guard status                            phase, last reading, what it did
   eden-guard release [--resume]                lift the hold now (his say); --resume
                                                also brings the paused chats back
@@ -31,7 +31,6 @@ DIR = os.path.join(HOME, ".local/state/eden-guard")
 STATE = os.path.join(DIR, "state.json")
 LOG = os.path.join(DIR, "log")
 COURIER_LOG = os.path.join(DIR, "courier.log")
-TOKEN_FILE = os.path.join(HOME, ".claude/accounts/.long-tokens/eden.json")
 PAUSED_FILE = os.path.join(HOME, ".local/state/claude-pause/paused.json")
 CLAUDE = os.path.join(HOME, ".local/bin/claude")
 BRIDGE = "http://localhost:8080/api/send"
@@ -39,6 +38,7 @@ MY_CLAUDE = "120363410856554324@g.us"
 EXEMPT_UNITS = ("claude-whatsapp.service", "claude-whatsapp-monitor.service",
                 "eden-guard.service", "whatsapp-bridge.service")
 MARK = "EDEN_GUARD_COURIER"
+TOKDIR = os.path.join(HOME, ".claude/accounts/.long-tokens")
 
 
 def log(msg):
@@ -74,11 +74,19 @@ def wa(text):
         log(f"wa FAILED: {e}")
 
 
+def acct():
+    return os.environ.get("EG_ACCOUNT") or rj(STATE, {}).get("account", "eden")
+
+
+def token_file():
+    return os.path.join(TOKDIR, acct() + ".json")
+
+
 # ---- reading -----------------------------------------------------------
 def read_eden():
-    tok = rj(TOKEN_FILE, {}).get("token")
+    tok = rj(token_file(), {}).get("token")
     if not tok:
-        raise RuntimeError("no eden token")
+        raise RuntimeError("no token for " + acct())
     body = {"model": "claude-haiku-5-5", "max_tokens": 1,
             "system": "You are Claude Code, Anthropic's official CLI for Claude.",
             "messages": [{"role": "user", "content": "hi"}]}
@@ -212,7 +220,7 @@ def courier(targets, text):
               "4. Reply with one line: how many you sent.\nDo nothing else.\n"
               "---BEGIN MESSAGE---\n" + text + "\n---END MESSAGE---\n")
     env = dict(os.environ, **{MARK: "1"})
-    tok = rj(TOKEN_FILE, {}).get("token")
+    tok = rj(token_file(), {}).get("token")
     if tok:
         env["CLAUDE_CODE_OAUTH_TOKEN"] = tok   # laptop logins are at 99%
     os.makedirs(DIR, exist_ok=True)
@@ -268,7 +276,7 @@ def stop_everything(record):
 def local(action, until):
     if action == "warn":
         courier(live_targets(),
-                "EDEN-GUARD: the eden Claude login has hit 90% of its weekly quota. "
+                f"EDEN-GUARD: the {acct()} Claude login has hit {float(os.environ.get('EG_AT') or rj(STATE, {}).get('at', 90)):.0f}% of its weekly quota. "
                 "Eitan asked for EVERY Claude on the server and the laptop to pause until "
                 f"{until} unless he says otherwise. You will be force-stopped in about 1 minute. "
                 "Save your state now: write down where you are and what is next (in your "
@@ -299,6 +307,7 @@ def both(action, until):
     local(action, until)
     try:
         subprocess.run(["ssh", "-o", "ConnectTimeout=15", "laptop",
+                        f"EG_ACCOUNT={acct()} EG_AT={rj(STATE, {}).get('at', 90)} "
                         f"~/.local/bin/eden-guard local {action} --until '{until}'"],
                        capture_output=True, timeout=180)
     except Exception as e:
@@ -323,7 +332,7 @@ def tick():
             st["phase"] = "done"
             wj(STATE, st)
             log("window over, never fired")
-            wa("[eden-guard] It's 10:00 and eden never got down to 10% left "
+            wa(f"[eden-guard] It's {label} and {acct()} never reached {st['at']:.0f}% used "
                f"(last reading {st.get('last', '?')}% used), so nothing was paused. Guard is off now.")
             disable()
             return
@@ -339,11 +348,11 @@ def tick():
         st["last"], st["last_t"] = round(u * 100), time.time()
         wj(STATE, st)
         if u * 100 >= st["at"]:
-            log(f"eden at {u*100:.0f}% -> WARN")
+            log(f"{acct()} at {u*100:.0f}% -> WARN")
             st["phase"], st["warned_at"] = "warned", time.time()
             wj(STATE, st)
             both("warn", label)
-            wa(f"[eden-guard] Eden is at {u*100:.0f}% used (10% left). Told every Claude on "
+            wa(f"[eden-guard] {acct()} is at {u*100:.0f}% used. Told every Claude on "
                f"the server and laptop to save and stop; force-stopping them in 1 minute and "
                f"holding them until {label}. Say \"eden release\" to let them run sooner.")
     elif ph == "warned":
@@ -399,7 +408,7 @@ def main():
         end = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
         if end <= now:
             end += timedelta(days=1)
-        st = {"phase": "armed", "at": float(opt("--at", "90")),
+        st = {"phase": "armed", "at": float(opt("--at", "90")), "account": opt("--account", "eden"),
               "until": end.isoformat(), "started": now.isoformat(timespec="seconds")}
         wj(STATE, st)
         install(st)
