@@ -347,6 +347,31 @@ def tick():
             return
         st["last"], st["last_t"] = round(u * 100), time.time()
         wj(STATE, st)
+        if u * 100 >= st["at"] and st.get("swap_to"):
+            # Swap mode: move both machines to another login instead of pausing,
+            # then keep guarding that login with the follow-up threshold/time.
+            new, was = st.pop("swap_to"), acct()
+            log(f"{was} at {u*100:.0f}% -> SWAP to {new}")
+            res = []
+            for cmd in ([os.path.join(HOME, ".local/bin/claude-account"), "use", new, "--force"],
+                        ["ssh", "-o", "ConnectTimeout=15", "laptop",
+                         f"~/.local/bin/claude-account use {new} --force"]):
+                try:
+                    r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+                    res.append("ok" if r.returncode == 0 else f"rc={r.returncode}")
+                except Exception as e:
+                    res.append(f"failed: {e}")
+            log(f"swap results server={res[0]} laptop={res[1]}")
+            st["account"] = new
+            st["at"] = float(st.pop("then_at", 80))
+            if st.get("then_until"):
+                st["until"] = st.pop("then_until")
+            st["last"], st["last_t"] = 0, 0
+            wj(STATE, st)
+            wa(f"[eden-guard] {was} reached {u*100:.0f}% used, so both machines moved to {new} "
+               f"(server {res[0]}, laptop {res[1]}). Now pausing everything only if {new} hits "
+               f"{st['at']:.0f}% before {until_dt(st).strftime('%H:%M')}.")
+            return
         if u * 100 >= st["at"]:
             log(f"{acct()} at {u*100:.0f}% -> WARN")
             st["phase"], st["warned_at"] = "warned", time.time()
