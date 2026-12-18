@@ -21,9 +21,8 @@ Usage:
   claude-account heal            repair a login that is live in two config dirs at once
   claude-account keepfresh       renew live logins hours before they expire (timer)
   claude-account refresh <name>  refresh a parked login now (--force: even if still fresh)
-  claude-account settle          put every open chat on the account this machine bills
-                                 (clears /token pins, restarts chats started on another
-                                 one; `use` runs it by itself)
+  claude-account settle          clear /token pins to other accounts and list any chat
+                                 not on this machine's account (`use` runs it itself)
 
 Options:
   -f, --force    switch even while Claude is mid-task
@@ -35,11 +34,10 @@ Switching is live. Claude Code re-reads the credentials file on every turn
 (verified), so chats you already have open move to the new account on their
 next message - nothing to restart, nothing to reopen. Two kinds of chat never
 follow a file swap: one pinned with `/token <acct>` (claude-token), and one that
-started while a token account was on (the token sits in its env). So every `use`
-ends with `settle`: it clears /token pins to other accounts (backup under
-accounts/backups/*-pins), restarts the daemon so no pre-warmed spare holds an old
-login, restarts every quiet chat that started on another account, prints NOT MOVED
-for anything left, and leaves a helper that moves busy chats once they go quiet.
+started under the old settings.json-env token accounts. So every `use`
+ends with `settle`, which clears /token pins to other accounts (backup under
+accounts/backups/*-pins). Token accounts (eden) are swapped through the same file,
+never through settings.json env, so they move live too. Nothing is restarted.
 
 A login parked for hours has an expired token, and switching it in used to hand
 that dead token to every open chat at once: they all raced to refresh it and
@@ -185,10 +183,14 @@ def profiles():
 
 
 # Token accounts: a long-lived `claude setup-token` token (from `claude-token login`)
-# with no full saved login on this machine. `use <name>` makes every NEW chat bill it
-# by putting CLAUDE_CODE_OAUTH_TOKEN in ~/.claude/settings.json env (Claude puts that
-# ahead of the stored login); `use <slot>` takes it out again. Nothing rotates, so it
-# can live on several machines at once (eden on the server, 17 Dec 2026).
+# with no full saved login on this machine. `use <name>` turns it into an ordinary
+# slot whose credentials.json holds the long token (no refresh token, nothing ever
+# rotates) and swaps it in like any other slot, so every open chat follows on its
+# next message, both ways. Tested 18 Dec 2026 on 2.1.352 with a live process.
+# NEVER put it in settings.json env again: a running Claude picks up a NEW value
+# there live, but removing the key (or setting it to "" or null) leaves the old
+# token in the process for good, so every switch back stranded the open chats on
+# the old account until they restarted (18 Dec 2026, eden stuck on the server).
 LONG_TOKENS = os.path.join(STORE, ".long-tokens")
 TOKEN_ACTIVE = os.path.join(STORE, ".token-active")
 SETTINGS = os.path.join(CLAUDE_DIR, "settings.json")
@@ -209,6 +211,28 @@ def token_active():
     except OSError:
         return None
     return n if n in token_accounts() else None
+
+
+def ensure_token_slot(name):
+    """Make token account <name> a real slot: credentials.json carries the long
+    token as its access token, identity/meta carry its email. Idempotent."""
+    m = read_json(os.path.join(LONG_TOKENS, name + ".json"), {}) or {}
+    tok = m.get("token")
+    if not tok:
+        die(f"{RED}Token account {name!r} has no token in it.{RST}")
+    exp = int((m.get("expires") or time.time() + 300 * 86400) * 1000)
+    os.makedirs(slot(name), mode=0o700, exist_ok=True)
+    if oauth_of(slot_cred(name)).get("accessToken") != tok:
+        write_json(slot_cred(name), {"claudeAiOauth": {
+            "accessToken": tok, "refreshToken": "", "expiresAt": exp,
+            "scopes": ["user:inference"], "subscriptionType": None}}, 0o600)
+    ident = {"oauthAccount": {"emailAddress": m.get("email") or "",
+                              "organizationUuid": m.get("org") or "",
+                              "displayName": name}}
+    if not os.path.exists(slot_identity(name)):
+        write_json(slot_identity(name), ident, 0o600)
+    if not os.path.exists(slot_meta(name)):
+        write_json(slot_meta(name), {"email": m.get("email"), "plan": "token"}, 0o600)
 
 
 def set_token_override(name):
@@ -232,8 +256,6 @@ def set_token_override(name):
 CHAT_MAP = os.path.join(STORE, "chat-tokens.json")       # claude-token's per-chat pins
 CHAT_MAP_LOCK = os.path.join(STORE, ".chat-tokens.lock")
 CHATSET = os.path.join(STORE, ".chat-settings")
-RELAUNCH = os.path.join(STORE, ".chat-relaunch")
-SETTLE_LOG = os.path.join(STORE, "settle.log")
 
 
 def proc_env_token(pid):
@@ -357,15 +379,6 @@ def daemon_procs():
     return spares, live
 
 
-def chat_quiet(a):
-    """Idle AND nothing running in the background (a render, a monitor): only
-    then can a restart not cost it anything."""
-    if a.get("status") != "idle":
-        return False
-    st = read_json(os.path.join(CLAUDE_DIR, "jobs", a["id"], "state.json"), {}) or {}
-    return not ((st.get("inFlight") or {}).get("tasks") or 0)
-
-
 def chat_account(pid, a, target_tok, unpinned):
     """What a live chat bills, as (ok, label)."""
     tok = proc_env_token(pid)
@@ -377,109 +390,26 @@ def chat_account(pid, a, target_tok, unpinned):
     return True, ""
 
 
-def settle(wait=False):
-    """Make every chat on this machine bill what the machine bills: clear /token
-    pins to other accounts, drop the daemon's pre-warmed spares that carry an old
-    token, and restart (in place, flags kept) every chat that started on another
-    account. A chat that is busy is left alone; with wait=True a detached helper
-    moves it the moment it goes idle. Prints what still is not moved."""
+def settle():
+    """Every switch is a swap of ~/.claude/.credentials.json, which open chats
+    re-read on every message, so nothing is ever restarted. This only clears
+    /token pins to other accounts (a pin beats the machine login) and reports
+    any chat that still carries an old-style env token from before 18 Dec 2026:
+    that one moves by itself the next time Claude restarts it."""
     target, target_tok = target_now()
-    info(f"{DIM}Settling every chat onto {target}...{RST}")
     unpinned = set(unpin_chats(target))
-    spares, live = daemon_procs()
-    stale_spares = [p for p in spares if proc_env_token(p) != target_tok]
-    wrong = {pid: a for pid, a in live.items()
-             if not chat_account(pid, a, target_tok, unpinned)[0]}
-    if stale_spares or wrong:
-        # The daemon hands its own env to every chat it starts or restarts, so it
-        # restarts first (workers kept) and its old spares go with it.
-        subprocess.run(["claude", "daemon", "stop", "--any", "--keep-workers"],
-                       capture_output=True, timeout=60)
-        time.sleep(1)
-        for p in stale_spares:
-            host = None
-            with contextlib.suppress(OSError, ValueError, IndexError):
-                with open(f"/proc/{p}/stat") as fh:
-                    host = int(fh.read().rsplit(")", 1)[1].split()[1])
-            victims = [p] + ([host] if host and proc_args(host)[1:2] == ["bg-pty-host"] else [])
-            for q in victims:
-                with contextlib.suppress(ProcessLookupError, PermissionError):
-                    os.kill(q, 15)
-        if stale_spares:
-            info(f"  {GRN}dropped{RST} {len(stale_spares)} pre-warmed spare(s) holding an old login")
-    attached = set()
-    for d in os.listdir("/proc"):
-        if d.isdigit():
-            args = proc_args(d)
-            if args[:2] == ["claude", "attach"] and len(args) == 3:
-                attached.add(args[2])
-    left = []
-    for pid, a in wrong.items():
-        name = a.get("name") or a["id"]
-        if not chat_quiet(a):
-            left.append(a)
-            continue
-        if a["id"] in attached:
-            os.makedirs(RELAUNCH, mode=0o700, exist_ok=True)
-            atomic_write(os.path.join(RELAUNCH, a["sessionId"] + ".json"),
-                         json.dumps({"sid": a["sessionId"], "attach": a["id"],
-                                     "at": time.time(), "account": "default"}), 0o600)
-        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_OAUTH_TOKEN"}
-        r = subprocess.run(["claude", "respawn", a["id"]], capture_output=True, text=True,
-                           timeout=120, cwd=HOME, stdin=subprocess.DEVNULL, env=env)
-        if r.returncode == 0:
-            info(f"  {GRN}moved{RST} {name}")
-        else:
-            info(f"  {RED}could not restart{RST} {name}: "
-                 f"{(r.stderr or r.stdout).strip()[:120]}")
-            left.append(a)
-    # Verify from scratch: what does every live chat bill now?
-    time.sleep(3)
-    spares, live = daemon_procs()
-    bad = [(a, chat_account(pid, a, target_tok, set())[1]) for pid, a in live.items()
-           if not chat_account(pid, a, target_tok, set())[0]]
-    bad_spares = [p for p in spares if proc_env_token(p) != target_tok]
+    _, live = daemon_procs()
+    bad = [(a, chat_account(pid, a, target_tok, unpinned)[1]) for pid, a in live.items()
+           if not chat_account(pid, a, target_tok, unpinned)[0]]
     for a, why in bad:
-        busy = not chat_quiet(a)
-        info(f"  {YEL}NOT MOVED{RST} {a.get('name') or a['id']}: still bills {why}"
-             + (f" {DIM}(busy, moves when it goes idle){RST}" if busy and wait else
-                f" {DIM}(busy){RST}" if busy else ""))
-    if bad_spares:
-        info(f"  {YEL}NOT MOVED{RST} {len(bad_spares)} spare(s) still hold an old login")
-    if not bad and not bad_spares:
+        info(f"  {YEL}not on {target}{RST} {a.get('name') or a['id']}: bills {why}")
+    if not bad:
         info(f"{GRN}All {len(live)} open chat(s) bill {BLD}{target}{RST}")
-    already = subprocess.run(["pgrep", "-f", "claude-account settle --until-idle"],
-                             capture_output=True).returncode == 0
-    if wait and bad and not already:
-        with open(SETTLE_LOG, "a") as log:
-            subprocess.Popen([os.path.realpath(sys.argv[0]), "settle", "--until-idle"],
-                             stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                             start_new_session=True)
-    return 0 if not bad and not bad_spares else 1
+    return 0 if not bad else 1
 
 
 def cmd_settle(args):
-    """`settle [--until-idle]`: --until-idle keeps checking every 30 s for up to
-    12 h and moves busy chats the moment they go idle, then exits."""
-    if "--until-idle" not in args:
-        return settle(wait=True)
-    deadline = time.time() + 12 * 3600
-    while time.time() < deadline:
-        time.sleep(60)
-        _, target_tok = target_now()
-        _, live = daemon_procs()
-        wrong = [a for p, a in live.items() if not chat_account(p, a, target_tok, set())[0]]
-        if not wrong:
-            return 0
-        if any(chat_quiet(a) for a in wrong):
-            info(f"[{datetime.now():%F %T}] a chat went idle, settling")
-            if settle(wait=False) == 0:
-                return 0
-    return 1
-
-
-def move_open_chats():
-    settle(wait=True)
+    return settle()
 
 
 def active_name():
@@ -1090,16 +1020,7 @@ def cmd_use(args):
             + (", ".join(profiles()) or "(none)"))
     name = check_name(pos[0])
     if name in token_accounts():
-        if token_active() == name:
-            info(f"{GRN}Already on {BLD}{name}{RST}{GRN} (token account){RST}")
-            settle(wait=True)
-            return 0
-        set_token_override(name)
-        m = read_json(os.path.join(LONG_TOKENS, name + ".json"), {}) or {}
-        info(f"{GRN}Switched to {BLD}{name}{RST}{GRN} - {m.get('email') or '?'} (token account){RST}")
-        info(f"{DIM}Moving open chats over (a token is only read when a chat starts)...{RST}")
-        move_open_chats()
-        return 0
+        ensure_token_slot(name)
     if name not in profiles():
         die(f"{RED}No saved account called {name!r}.{RST}\nSaved: "
             + (", ".join(profiles() + token_accounts()) or "(none)"))
@@ -1108,18 +1029,16 @@ def cmd_use(args):
 
     cur = active_name()
     if token_active():
+        # Old design: a token in settings.json env. Clear it (new chats stop
+        # using it); chats started under it keep it until Claude restarts them.
         was = token_active()
         set_token_override(None)
-        info(f"{DIM}Token account '{was}' switched off: new chats use the saved login again.{RST}")
-        move_open_chats()
-        if cur == name:
-            info(f"{GRN}Switched to {BLD}{name}{RST}")
-            return 0
+        info(f"{DIM}Old-style token account '{was}' taken out of settings.json.{RST}")
     if cur == name:
         st = live_status() or {}
         info(f"{GRN}Already on {BLD}{name}{RST}{GRN}{RST}"
              + (f" {DIM}({st.get('email')}){RST}" if st.get("email") else ""))
-        settle(wait=True)
+        settle()
         return 0
 
     if not busy_guard(force):
@@ -1176,7 +1095,7 @@ def cmd_use(args):
     info(f"{GRN}Switched to {BLD}{name}{RST}{GRN} - {who}{plan}{RST}")
     # A chat on the saved login follows the swap on its next message, but one
     # pinned with /token, or started while a token account was on, never does.
-    settle(wait=True)
+    settle()
     return 0
 
 

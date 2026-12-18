@@ -74,14 +74,16 @@ def read_json(path):
 
 
 def token(path):
-    """The refresh token in a credentials file, or '' when it holds none."""
+    """The refresh token in a credentials file, or '' when it holds none. A
+    token-account slot (claude-account, eden) has a long-lived access token and
+    no refresh token by design: that counts as a login, not a blank."""
     doc = read_json(path)
     if not isinstance(doc, dict):
         return ""
     oauth = doc.get("claudeAiOauth") or doc
     if not isinstance(oauth, dict):
         return ""
-    return str(oauth.get("refreshToken") or "")
+    return str(oauth.get("refreshToken") or oauth.get("accessToken") or "")
 
 
 def fingerprint(tok):
