@@ -1,0 +1,8 @@
+[Unit]
+Description=Apeirion stats watch: checks the social stats were read today, restarts the brand Chrome if it is down, alerts the Apeirion WhatsApp group when a platform is stale
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/code/MyProjects/Apeirion/scripts/ops/stats-watch.py
