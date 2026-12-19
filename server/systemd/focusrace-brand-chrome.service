@@ -1,0 +1,13 @@
+[Unit]
+Description=FocusRace brand Chrome: the signed-in @focusracehq social accounts. The publisher posts through it and The Dashboard reads views, likes and followers through it every hour. If it is down the daily stats are lost for good (SurfStatus lost 16-17 Dec 2026 that way).
+After=vpn-xvfb.service network-online.target
+Wants=vpn-xvfb.service network-online.target
+
+[Service]
+Environment=DISPLAY=:81
+ExecStart=/opt/google/chrome/chrome --user-data-dir=%h/.local/share/advertising/chrome/focusrace --remote-debugging-port=9386 --remote-debugging-address=127.0.0.1 --password-store=basic --no-first-run --no-default-browser-check --disable-session-crashed-bubble --hide-crash-restore-bubble --window-size=1340,880 --window-position=10,10 --lang=en-US about:blank
+Restart=always
+RestartSec=60
+
+[Install]
+WantedBy=default.target
