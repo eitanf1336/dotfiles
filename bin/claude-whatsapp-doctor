@@ -49,6 +49,18 @@ BRIDGE_UNIT=whatsapp-bridge.service
 
 mkdir -p "$STATE_DIR" "$UNIT_DIR"
 
+# 2026-12-19: "My Claude" moved from this per-message bot to ONE persistent Claude chat fed by
+# mainchat-relay.service (claude-whatsapp-bot/mainchat/). The RETIRED marker (written by mainchat/cutover.sh,
+# removed by mainchat/rollback.sh) means the bot is off ON PURPOSE: never re-enable or restart it. The doctor
+# then keeps the relay enabled and running instead (sections 4, 5 and 6 act on $UNIT), and skips the
+# bot-only repairs (unit rewrite, poll-loop deafness). Bridge, link and send checks run either way.
+RETIRED=0
+if [[ -f "$STATE_DIR/RETIRED" ]]; then
+    RETIRED=1
+    UNIT=mainchat-relay.service
+    UNIT_PATH="$UNIT_DIR/$UNIT"
+fi
+
 log() { printf '[%s] %s\n' "$(date '+%F %T')" "$*" >>"$LOG"; }
 
 # Keep the log from growing forever.
@@ -102,6 +114,7 @@ BOT_DIR=$(dirname "$BOT_PY")
 
 # --- 2. Make sure the unit exists and points at the real bot.py --------------
 need_reload=0
+if (( ! RETIRED )); then
 
 # A dangling symlink is the exact failure we are guarding against: -f is false
 # for it, so this branch catches both "missing" and "points into the void".
@@ -153,6 +166,8 @@ if [[ -f "$proj_unit" ]] && ! grep -q "ExecStart=.*$BOT_PY" "$proj_unit"; then
     sed -i "s|^ExecStart=.*|ExecStart=/usr/bin/python3 $BOT_PY|" "$proj_unit"
     log "fixed stale ExecStart in project unit $proj_unit"
 fi
+
+fi  # end of the bot-only unit repair (skipped when RETIRED)
 
 # --- 3. Repair helper symlinks the bot shells out to -------------------------
 # wa-history broke the same way; a dangling link only degrades the bot (it logs
@@ -345,7 +360,7 @@ deaf_restart() {   # $1 = reason
     fi
 }
 
-if systemctl --user is-active --quiet "$UNIT" && [[ -n "$BRIDGE_DIR" ]]; then
+if (( ! RETIRED )) && systemctl --user is-active --quiet "$UNIT" && [[ -n "$BRIDGE_DIR" ]]; then
     # Wedged poll loop. Skipped silently when the heartbeat file does not exist
     # yet (an older bot.py, or a bot that just started): absence is not evidence.
     if [[ -f "$HEARTBEAT" ]]; then

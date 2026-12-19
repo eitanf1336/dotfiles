@@ -37,7 +37,7 @@ Eitan has two Linux machines on one Tailscale network:
 - The Dashboard: `the-dashboard.service` (:7777), sync and marketing timers, `advertising-post-stats.timer`.
   `dash` on the laptop is a wrapper that runs on the server (spools offline). Devstats, Cloudflare token and
   Ko-fi/credential files are pushed hourly from the laptop by `dashboard-laptop-push.timer`.
-- WhatsApp: `whatsapp-bridge` (127.0.0.1:8080), `claude-whatsapp` (My Claude bot), `claude-whatsapp-monitor`,
+- WhatsApp: `whatsapp-bridge` (127.0.0.1:8080), `mainchat-relay` (My Claude since 19 Dec 2026: ONE persistent `claude --bg` chat named "My Claude"; the old per-message bot `claude-whatsapp` is disabled, files kept, undo = `claude-whatsapp-bot/mainchat/rollback.sh`; see that README), `claude-whatsapp-monitor`,
   `whatclaude` (:8090), doctor/assist timers, `surf-report.timer`, `facing-report-check.timer` (SurfStatus readers' "wrong direction?" reports, verdict to the Surf Status group), `ai-detect-*` timers.
   The laptop has a READ-ONLY mirror of messages.db (`wa-mirror.timer`, ~30 s lag) and a guard file
   `~/.config/whatsapp-claude/REMOTE` that stops any laptop bridge from starting. Never start a bridge on the laptop.

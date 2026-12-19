@@ -1,0 +1,14 @@
+[Unit]
+Description=My Claude relay: every message of his in the "My Claude" WhatsApp group (except agent-<name> ones) goes into ONE persistent Claude chat on this server, which answers in the group (replaced the per-message bot claude-whatsapp.service on 19 Dec 2026)
+After=network-online.target whatsapp-bridge.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=PATH=%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/code/claude-stuff/claude-whatsapp-bot/mainchat/mainchat-relay.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
