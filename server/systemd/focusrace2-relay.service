@@ -1,0 +1,14 @@
+[Unit]
+Description=FocusRace posting relay (agent-focusrace2): his messages starting with "agent-focusrace2" in the FocusRace group or My Claude go into chat 45aff3cf on this server
+After=network-online.target whatsapp-bridge.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=PATH=%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/state/agent-focusrace2/relay.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
