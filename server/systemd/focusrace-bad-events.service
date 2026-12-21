@@ -1,0 +1,11 @@
+[Unit]
+Description=FocusRace bad events: hourly snapshot of racers, one digest to the FocusRace group at 20:00 Israel time on bad days
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/code/MyProjects/FocusRace/scripts/bad-events-watch.py
+TimeoutStartSec=600
