@@ -19,5 +19,5 @@ while true; do
     sqlite3 "file:$D?mode=ro" "select max(datetime(timestamp)) from messages where $W" > "$C"
     echo "MESSAGE(S) FROM EITAN IN TECHNION CLAUDE:"; echo "$r"; exit 0
   fi
-  sleep 20
+  sleep 3
 done
