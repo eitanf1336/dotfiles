@@ -103,14 +103,17 @@ import os
 import re
 import select
 import signal
+import sqlite3
 import struct
 import subprocess
 import sys
 import termios
+import threading
 import datetime
 import time
 import tty
 import unicodedata
+from array import array
 from pathlib import Path
 
 # Per-project colors (see projcolor.py). It sits next to this file; import it by
@@ -318,6 +321,27 @@ def _load_json(path):
     return {}
 
 
+_JSON_CACHE = {}
+
+
+def _load_cached(path):
+    """_load_json, re-read only when the file changed. Every caller gets the same
+    dict back, so treat it as READ-ONLY (edits go through _json_set)."""
+    try:
+        st = os.stat(path)
+        sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        sig = None
+    hit = _JSON_CACHE.get(path)
+    if hit is None or hit[0] != sig:
+        hit = _JSON_CACHE[path] = (sig, _load_json(path))
+    return hit[1]
+
+
+def _same(a, b):
+    return a is b or a == b
+
+
 def _atomic_write_json(path, data):
     """Write JSON atomically (temp file + rename) so a concurrent reader never
     sees a partial file and a crash can't corrupt it."""
@@ -363,7 +387,7 @@ def _json_update(path, fn):
 
 
 def load_store():
-    return _load_json(STORE)
+    return _load_cached(STORE)
 
 
 # When each chat was last (re)filed into a category, as unix timestamps keyed by
@@ -373,7 +397,7 @@ MOVED_STORE = HOME / ".claude" / "chats" / "moved.json"
 
 
 def load_moved():
-    return _load_json(MOVED_STORE)
+    return _load_cached(MOVED_STORE)
 
 
 PROJECTS_STORE = HOME / ".claude" / "chats" / "projects.json"
@@ -416,7 +440,7 @@ def load_superseded():
     # A chat can never supersede itself, and an entry saying it does hides a
     # live chat from the board for good. Seven of those were found on
     # 2026-09-02, three of them over chats that were running at the time.
-    return {k: v for k, v in _load_json(SUPERSEDED_STORE).items() if k != v}
+    return {k: v for k, v in _load_cached(SUPERSEDED_STORE).items() if k != v}
 
 
 # Diagnostic tracing for the "Ctrl+Z sometimes stops a live agent" report.
@@ -480,7 +504,7 @@ def load_project_tags():
     than the one implied by its folder (e.g. grouping homework chats from several
     folders under one 'HW' project). Empty file = every chat just uses its
     folder, exactly like before this feature existed."""
-    return _load_json(PROJECT_TAGS_STORE)
+    return _load_cached(PROJECT_TAGS_STORE)
 
 
 def project_key_for(chat, tags):
@@ -674,29 +698,75 @@ _NOT_TYPED = ("<task-notification", "[SYSTEM", "Another Claude session",
 class Lineage:
     """Which same-named chats are copies, and which one was typed in last.
 
-    Both answers are cached on disk, so a board start or auto-reload does not
-    re-read a gigabyte of transcripts."""
+    Kept in a small sqlite file, one row per transcript, and transcripts only
+    grow, so each is read once and then only its new tail. (Until 23 Dec 2026
+    this was one JSON of 31 MB, rewritten whole every 2 s while any chat with
+    copies was running, and one new bot chat re-read all 7000 of its siblings.)"""
+
+    FLUSH_S = 30
 
     def __init__(self):
-        self.file = HOME / ".cache" / "claude-c" / "lineage.json"
-        d = _load_json(self.file)
-        self.groups = d.get("groups", {})      # signature -> [component number]
-        self.activity = d.get("activity", {})  # path -> [offset, typed, last]
-        self.dirty = False
+        self.file = HOME / ".cache" / "claude-c" / "lineage.db"
+        self.known = {}      # first member's path -> (signature, components)
+        self.activity = {}   # path -> [offset, typed, last]
+        self._seen_size = {}  # path -> size recency() last looked at
+        self._new = {"grp": {}, "act": {}, "ids": {}}   # rows waiting for save()
+        self._flushed = 0.0
+        self.db = None
+        try:
+            self.file.parent.mkdir(parents=True, exist_ok=True)
+            self.db = sqlite3.connect(self.file, timeout=1)
+            self.db.execute("PRAGMA journal_mode=WAL")
+            self.db.execute("PRAGMA synchronous=OFF")   # a cache: speed over safety
+            for t in ("grp(k PRIMARY KEY, sig, v)", "act(k PRIMARY KEY, off, typed, last)",
+                      "ids(k PRIMARY KEY, off, v)", "tried(k PRIMARY KEY, sig)"):
+                self.db.execute(f"CREATE TABLE IF NOT EXISTS {t}")
+            self.known = {k: (sig, array("I", v))
+                          for k, sig, v in self.db.execute("SELECT k, sig, v FROM grp")}
+            self.activity = {k: [o, t, l] for k, o, t, l in
+                             self.db.execute("SELECT k, off, typed, last FROM act")}
+        except (sqlite3.Error, OSError):
+            pass
+
+    def _own_ids(self, path):
+        """8-byte prefixes of every message uuid the transcript owns."""
+        key, off, ids = str(path), 0, b""
+        row = self._new["ids"].get(key)
+        if row is None and self.db:
+            try:
+                row = self.db.execute("SELECT off, v FROM ids WHERE k=?", (key,)).fetchone()
+            except sqlite3.Error:
+                row = None
+        if row:
+            off, ids = row
+        try:
+            size = os.stat(path).st_size
+            if size < off:
+                off, ids = 0, b""
+            if size > off:
+                start, found = off, []
+                with open(path, "rb") as fh:
+                    fh.seek(off)
+                    for line in fh:
+                        if not line.endswith(b"\n"):
+                            break  # still being written
+                        off += len(line)
+                        found += _OWN_UUID_RE.findall(line)
+                if off > start:
+                    ids += b"".join(bytes.fromhex(u.replace(b"-", b"").decode())[:8]
+                                    for u in found if len(u.replace(b"-", b"")) == 32)
+                    self._new["ids"][key] = (off, ids)
+        except OSError:
+            pass
+        return array("Q", ids)
 
     def components(self, members, links):
         """Split same-named chats into the sets that really are one chat."""
-        members = sorted(members, key=lambda c: str(c["path"]))
-        h = hashlib.sha1()
-        for c in members:
-            try:
-                size = c["path"].stat().st_size
-            except OSError:
-                size = 0
-            # bit_length: look again each time a file doubles, so a transcript
-            # that was still being mirrored when first seen gets linked later.
-            h.update(f"{c['path']}:{size.bit_length()};".encode())
-        sig = h.hexdigest()
+        members = sorted(members, key=lambda c: c["p"])
+        # bit_length: look again each time a file doubles, so a transcript
+        # that was still being mirrored when first seen gets linked later.
+        sig = hashlib.sha1("".join(f"{c['p']}:{c['size'].bit_length()};"
+                                   for c in members).encode()).hexdigest()
         root = list(range(len(members)))
 
         def find(i):
@@ -705,21 +775,20 @@ class Lineage:
                 i = root[i]
             return i
 
-        known = self.groups.get(sig)
-        if known is None or len(known) != len(members):
+        name = members[0]["p"]
+        known = self.known.get(name)
+        if known is None or known[0] != sig or len(known[1]) != len(members):
             owner = {}
             for i, c in enumerate(members):
-                try:
-                    with c["path"].open("rb") as fh:
-                        for line in fh:
-                            for u in _OWN_UUID_RE.findall(line):
-                                root[find(i)] = find(owner.setdefault(u, i))
-                except OSError:
-                    pass
-            self.groups[sig] = [find(i) for i in range(len(members))]
-            self.dirty = True
+                for u in self._own_ids(c["path"]):
+                    j = owner.setdefault(u, i)
+                    if j != i:
+                        root[find(i)] = find(j)
+            comp = array("I", [find(i) for i in range(len(members))])
+            self.known[name] = (sig, comp)
+            self._new["grp"][name] = (sig, comp.tobytes())
         else:
-            root[:] = known
+            root[:] = known[1]
         at = {c["id"]: i for i, c in enumerate(members)}
         for c in members:  # a recorded continuation counts as proof too
             seen, nxt = set(), links.get(c["id"])
@@ -736,13 +805,13 @@ class Lineage:
     def recency(self, c):
         """Sort key: when he last typed here, then the last message. File mtime
         only breaks ties, because Claude touches idle transcripts all the time."""
-        key = str(c["path"])
+        key = c["p"]
         off, typed, last = self.activity.get(key, (0, "", ""))
+        size = c["size"]
         try:
-            size = c["path"].stat().st_size
-            if size < off:
-                off, typed, last = 0, "", ""
-            if size > off:
+            if self._seen_size.get(key) != size and size != off:
+                if size < off:
+                    off, typed, last = 0, "", ""
                 with c["path"].open("rb") as fh:
                     fh.seek(off)
                     for line in fh:
@@ -770,32 +839,68 @@ class Lineage:
                         if text and not _is_noise(text) and not text.startswith(_NOT_TYPED):
                             typed = max(typed, ts)
                 self.activity[key] = [off, typed, last]
-                self.dirty = True
+                self._new["act"][key] = (off, typed, last)
+            self._seen_size[key] = size
         except OSError:
             pass
         return (typed or last, last, c["mtime"])
 
-    def save(self):
-        if not self.dirty:
-            return
+    def tried(self, key, sig):
+        """True if this exact question was already asked (and answered no)."""
         try:
-            self.file.parent.mkdir(parents=True, exist_ok=True)
-            if len(self.groups) > 3000:  # old signatures; rebuilt when needed
-                self.groups = dict(list(self.groups.items())[-1500:])
-            tmp = self.file.with_suffix(f".tmp{os.getpid()}")
-            tmp.write_text(json.dumps({"groups": self.groups, "activity": self.activity}))
-            os.replace(tmp, self.file)
-            self.dirty = False
-        except OSError:
+            row = self.db.execute("SELECT sig FROM tried WHERE k=?", (key,)).fetchone()
+            if row and row[0] == sig:
+                return True
+            with self.db:
+                self.db.execute("INSERT OR REPLACE INTO tried VALUES (?,?)", (key, sig))
+        except (sqlite3.Error, AttributeError):
             pass
+        return False
+
+    def save(self):
+        new = self._new
+        if not any(new.values()) or not self.db:
+            return
+        if not (new["grp"] or new["ids"]) and time.time() - self._flushed < self.FLUSH_S:
+            return
+        self._flushed = time.time()
+        try:
+            with self.db:
+                for t, marks in (("grp", "?,?,?"), ("act", "?,?,?,?"), ("ids", "?,?,?")):
+                    self.db.executemany(f"INSERT OR REPLACE INTO {t} VALUES ({marks})",
+                                        [(k, *v) for k, v in new[t].items()])
+            self._new = {"grp": {}, "act": {}, "ids": {}}
+        except sqlite3.Error:
+            pass   # another board is writing: kept, tried again later
 
 
-def parse_chat(path):
-    """Return dict(id, cwd, title, ai_title, mtime) or None if unreadable/empty."""
+_LINEAGE = None
+
+
+def lineage():
+    """One per process: a board rebuilt after a chat reuses what it knows."""
+    global _LINEAGE
+    if _LINEAGE is None:
+        _LINEAGE = Lineage()
+    return _LINEAGE
+
+
+def parse_chat(path, prev=None):
+    """Return dict(id, cwd, title, ai_title, mtime) or None if unreadable/empty.
+    prev: an older parse of the same file. Folder and first message never change,
+    so then only the tail is read (names), not the whole transcript."""
     session_id = path.stem
     cwd = None
     title = None
     ai_title = None
+    if prev and prev["cwd"] != "(unknown)" and prev["title"] != "(no readable messages)":
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            return None
+        custom, ai = latest_titles(path)
+        return dict(prev, custom_title=custom, mtime=mtime, path=path,
+                    ai_title=prev["ai_title"] or ai)
     try:
         with path.open() as fh:
             for line in fh:
@@ -847,7 +952,7 @@ _parse_cache = None
 _parse_cache_dirty = False
 
 
-def _cached_parse(f):
+def _cached_parse(f, st=None):
     global _parse_cache, _parse_cache_dirty
     if _parse_cache is None:
         try:
@@ -855,28 +960,36 @@ def _cached_parse(f):
         except Exception:
             _parse_cache = {}
     try:
-        st = f.stat()
+        st = st or os.stat(f)
     except OSError:
         return None
     key = str(f)
     hit = _parse_cache.get(key)
-    if (hit and hit[0] == st.st_mtime and hit[1] == st.st_size
-            and "custom_title" in hit[2]):
+    if hit and "custom_title" not in hit[2]:
+        hit = None
+    if hit and hit[0] == st.st_mtime and hit[1] == st.st_size:
         c = dict(hit[2])
-        c["path"] = f
-        return c
-    c = parse_chat(f)
-    if c:
+        c["path"] = Path(key)
+    else:
+        c = parse_chat(Path(key), hit[2] if hit and hit[1] <= st.st_size else None)
+        if not c:
+            return None
         _parse_cache[key] = [st.st_mtime, st.st_size,
                              {k: v for k, v in c.items() if k != "path"}]
         _parse_cache_dirty = True
+    c["p"], c["size"], c["mtime"] = key, st.st_size, st.st_mtime
     return c
 
 
-def _save_parse_cache():
-    global _parse_cache_dirty
-    if not _parse_cache_dirty:
+_parse_cache_saved = 0.0
+
+
+def _save_parse_cache(every=0):
+    """Write the cache if it changed and the last write is `every` s old."""
+    global _parse_cache_dirty, _parse_cache_saved
+    if not _parse_cache_dirty or time.time() - _parse_cache_saved < every:
         return
+    _parse_cache_saved = time.time()
     try:
         tmp = _PARSE_CACHE_FILE.with_suffix(".tmp%d" % os.getpid())
         tmp.write_text(json.dumps(_parse_cache))
@@ -886,29 +999,112 @@ def _save_parse_cache():
         pass
 
 
-def scan_chats():
-    chats = []
-    if not PROJECTS_DIR.exists():
-        return chats
-    for proj in PROJECTS_DIR.iterdir():
-        if not proj.is_dir():
-            continue
-        for f in proj.glob("*.jsonl"):
-            c = _cached_parse(f)
-            if c:
-                chats.append(c)
-    remote_ids = set()
-    for host, root in remote_project_roots():
-        for proj in root.iterdir():
-            if not proj.is_dir():
+class ChatFiles:
+    """Every transcript on disk, kept current for next to nothing.
+
+    There are over 10,000 (bots leave one per call), and walking them all every
+    2 s in every open board is what made the board crawl. So a folder is listed
+    again only when the folder itself changed, transcripts used in the last days
+    are checked every time, and the old ones in turns, all of them within 15
+    refreshes. One per process, so coming back from a chat re-reads nothing."""
+
+    HOT_S = 2 * 86400
+    TURNS = 15
+
+    def __init__(self):
+        self.chats = {}     # path -> parsed chat dict (title/cwd are stable)
+        self.dirs = {}      # folder -> (stamp, {paths})
+        self.turn = 0
+
+    def _folders(self):
+        roots = [(None, PROJECTS_DIR)] + remote_project_roots()
+        for host, root in roots:
+            try:
+                with os.scandir(root) as it:
+                    for e in it:
+                        if e.is_dir():
+                            yield host, e.path
+            except OSError:
                 continue
-            for f in proj.glob("*.jsonl"):
-                c = _cached_parse(f)
+
+    def refresh(self, full=False, live=()):
+        """Returns (ids that appeared, anything appeared/vanished, anything moved).
+        full: check every file and re-read the names of the changed ones."""
+        global _parse_cache_dirty
+        chats, new_ids, moved = self.chats, set(), False
+        members, found = False, {}
+        for host, d in self._folders():
+            try:
+                st = os.stat(d)
+            except OSError:
+                continue
+            stamp = (st.st_mtime_ns, st.st_ctime_ns)
+            old = self.dirs.get(d)
+            # A folder touched this very second may change again unnoticed.
+            if old and old[0] == stamp and time.time() - st.st_ctime > 2:
+                found[d] = old
+                continue
+            try:
+                with os.scandir(d) as it:
+                    paths = {e.path for e in it if e.name.endswith(".jsonl")}
+            except OSError:
+                paths = set()
+            found[d] = (stamp, paths)
+            for p in paths:
+                if p in chats:
+                    continue
+                c = _cached_parse(p)
                 if c:
-                    c["host"] = host
-                    remote_ids.add(c["id"])
-                    chats.append(c)
-    _save_parse_cache()
+                    if host:
+                        c["host"] = host
+                    chats[p] = c
+                    new_ids.add(c["id"])
+                    members = True
+                else:
+                    found[d] = (None, paths)   # unreadable just now: try again
+        gone = set()
+        for d, (_, paths) in self.dirs.items():
+            now = found.get(d)
+            if now is None:
+                gone |= paths
+            elif now[1] is not paths:
+                gone |= paths - now[1]
+        for p in gone:
+            if chats.pop(p, None):
+                members = True
+            if _parse_cache and _parse_cache.pop(p, None):
+                _parse_cache_dirty = True
+        self.dirs = found
+        self.turn = (self.turn + 1) % self.TURNS
+        hot = time.time() - self.HOT_S
+        for i, (p, c) in enumerate(chats.items()):
+            if not (full or c["mtime"] > hot or i % self.TURNS == self.turn
+                    or c["id"] in live):
+                continue
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            if st.st_mtime == c["mtime"] and st.st_size == c["size"]:
+                continue
+            moved = True
+            if full or (c["title"] == "(no readable messages)" and st.st_size < 1 << 20):
+                fresh = _cached_parse(p, st)
+                if fresh:
+                    c.update(fresh)
+                    members = True   # its name may have changed
+            c["mtime"], c["size"] = st.st_mtime, st.st_size
+        _save_parse_cache(0 if full else 60)
+        return new_ids, members, moved or members
+
+
+_FILES = ChatFiles()
+
+
+def scan_chats():
+    _FILES.refresh()
+    chats = list(_FILES.chats.values())
+    remote_ids = {c["id"] for c in chats if c.get("host")}
     chats = [c for c in chats if c.get("host") or c["id"] not in remote_ids]
     chats.sort(key=lambda c: c["mtime"], reverse=True)
     return chats
@@ -982,7 +1178,7 @@ def agents_active(shared=False):
             return {}
         try:
             os.makedirs(os.path.dirname(cache), exist_ok=True)
-            tmp = f"{cache}.{os.getpid()}"
+            tmp = f"{cache}.{os.getpid()}.{threading.get_ident()}"
             with open(tmp, "w") as f:
                 json.dump(data, f)
             os.replace(tmp, cache)
@@ -993,6 +1189,32 @@ def agents_active(shared=False):
     for sid, rec in remote_agents().items():
         live.setdefault(sid, rec)
     return live
+
+
+class AgentsPoll:
+    """agents_active() off the drawing thread: `claude agents` takes 0.1 s on a
+    good day and seconds on a bad one, and the board froze for all of it."""
+
+    def __init__(self):
+        self.data, self.ts, self._busy = {}, 0.0, None
+
+    def _run(self, shared):
+        self.data = agents_active(shared=shared)
+        self.ts = time.time()
+
+    def now(self, max_age):
+        """The live agents, at most max_age s old (blocks only when older)."""
+        if time.time() - self.ts > max_age:
+            self._run(True)
+        return self.data
+
+    def kick(self, shared=True):
+        if self._busy is None or not self._busy.is_alive():
+            self._busy = threading.Thread(target=self._run, args=(shared,), daemon=True)
+            self._busy.start()
+
+
+_AGENTS = AgentsPoll()
 
 
 def session_file(full_id):
@@ -1020,14 +1242,14 @@ _STATUS_TAG_CACHE = {}
 _STATUS_TAG_RE = re.compile(r"^[A-Z][A-Z0-9 ·,'\u2014\u2013()/&+-]{2,60}$")
 
 
-def last_status_tag(full_id):
+def last_status_tag(full_id, path=None):
     """The CAPS status tag the last assistant turn signed off with, or None.
 
     Reads only the TAIL of the transcript: these files reach tens of megabytes on a
     long chat and the answer is always within the last turn or two. Scans backwards
     and stops at the first assistant message that ends in a tag.
     """
-    f = session_file(full_id)
+    f = path or session_file(full_id)
     if not f:
         return None
     try:
@@ -1111,23 +1333,42 @@ def session_has_user_turn(full_id):
     return False
 
 
+_JOB_CACHE = {}
+
+
+def _job_states():
+    """Every job's state.json, each re-read only when it changed."""
+    try:
+        with os.scandir(JOBS_DIR) as it:
+            files = [e.path + "/state.json" for e in it]
+    except OSError:
+        files = []
+    fresh = {}
+    for p in files:
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+        hit = _JOB_CACHE.get(p)
+        if hit is None or hit[0] != sig:
+            try:
+                with open(p) as fh:
+                    d = json.load(fh)
+                hit = (sig, d if isinstance(d, dict) else {})
+            except Exception:
+                continue
+        fresh[p] = hit
+    _JOB_CACHE.clear()
+    _JOB_CACHE.update(fresh)
+    return [d for _, d in fresh.values()]
+
+
 def job_tempo_map():
     """sessionId -> (state, tempo) from job state files, for richer status
     (the 'blocked' tempo is how we detect 'needs input')."""
-    m = {}
-    if JOBS_DIR.exists():
-        for d in JOBS_DIR.iterdir():
-            sf = d / "state.json"
-            if not sf.exists():
-                continue
-            try:
-                s = json.loads(sf.read_text())
-            except Exception:
-                continue
-            sid = s.get("sessionId")
-            if sid:
-                m[sid] = (s.get("state"), s.get("tempo"))
-    return m
+    return {s["sessionId"]: (s.get("state"), s.get("tempo"))
+            for s in _job_states() if s.get("sessionId")}
 
 
 def _headless_turn(a):
@@ -1361,7 +1602,7 @@ PAUSED_STORE = HOME / ".claude" / "chats" / "paused.json"
 
 
 def load_paused():
-    return _load_json(PAUSED_STORE)
+    return _load_cached(PAUSED_STORE)
 
 
 def _typed_since(path, since):
@@ -1396,37 +1637,25 @@ def _typed_since(path, since):
 
 
 def load_names():
-    return _load_json(NAMES_STORE)
+    return _load_cached(NAMES_STORE)
 
 
 def load_starred():
-    return _load_json(STARRED_STORE)
+    return _load_cached(STARRED_STORE)
 
 
 def load_special():
-    return _load_json(SPECIAL_STORE)
+    return _load_cached(SPECIAL_STORE)
 
 
 def load_hidden_chats():
-    return _load_json(HIDDEN_CHATS_STORE)
+    return _load_cached(HIDDEN_CHATS_STORE)
 
 
 def claude_names():
     """sessionId -> Claude's own auto-generated session name (from job files)."""
-    m = {}
-    if JOBS_DIR.exists():
-        for d in JOBS_DIR.iterdir():
-            sf = d / "state.json"
-            if not sf.exists():
-                continue
-            try:
-                s = json.loads(sf.read_text())
-            except Exception:
-                continue
-            sid, name = s.get("sessionId"), s.get("name")
-            if sid and name:
-                m[sid] = name
-    return m
+    return {s["sessionId"]: s["name"] for s in _job_states()
+            if s.get("sessionId") and s.get("name")}
 
 
 def setup_colors():
@@ -1578,16 +1807,20 @@ class App:
         self.superseded_map = load_superseded()   # old id -> continuation id (bg-resume)
         self.superseded = set(self.superseded_map)  # old ids hidden after bg-resume
         self.kept_superseded = set()  # superseded but NOT Done -> shown anyway ('⤷')
+        self._paused_seen = set()     # paused chats already checked at this size
         self._autolink_tried = set()  # compact children we've already tried to link
-        self.lineage = Lineage()
+        self.lineage = lineage()
         self.folded = {}           # older copy -> the same-named copy shown instead
         self.show_older = False    # 'a'
         self._last_move = None     # (id, prev_cat, prev_ts) — for `u` undo
         self._search = ""          # last `/` query, so / repeats find the next hit
-        self._chat_cache = {}   # path -> parsed chat dict (title/cwd are stable)
+        self._members = 0       # bumped when a chat appears, vanishes or is renamed
+        self._scan_in = None    # what the last rescan() was computed from
+        self._fold_in = None    # what the name groups were computed from
+        self._rows = None       # build_rows() result; None = work it out again
         self.all_chats = []
         self.tags = load_project_tags()  # sessionId -> project key override (rescan needs it)
-        self.rescan()           # populate self.all_chats from disk
+        self.rescan(full=True)  # populate self.all_chats from disk
         self.live = {}          # sessionId -> status icon key
         self.live_ids = set()   # sessions Claude treats as live agents
         self.cnames = {}        # sessionId -> Claude's auto name
@@ -1789,15 +2022,19 @@ class App:
     def refresh_live(self, force=False):
         """Recompute per-chat status + the live-agent set. The agents query is
         throttled (it spawns `claude`); job tempo files are cheap, read each time."""
-        now = time.time()
-        if force or now - self._agents_ts > 2.5:
-            self._agents = agents_active(shared=not force)
-            self._agents_ts = now
+        if self._agents_ts == 0:
+            self._agents = _AGENTS.now(60)   # first paint: a recent answer will do
+        if force or time.time() - _AGENTS.ts > 2.5:
+            _AGENTS.kick(shared=not force)   # its answer lands on a later tick
+        self._agents, self._agents_ts = _AGENTS.data, _AGENTS.ts
         jobs = job_tempo_map()
         active = self._agents
         self.cnames = claude_names()
-        self.live = {c["id"]: resolve_status(c["id"], active, jobs)
-                     for c in self.all_chats}
+        # Closed chats are all "done"; only live ones and failed jobs can differ.
+        self.live = dict.fromkeys((c["id"] for c in self.all_chats), "done")
+        for sid in active.keys() | jobs.keys():
+            if sid in self.live:
+                self.live[sid] = resolve_status(sid, active, jobs)
         # EVERY active background agent refuses a plain `--resume` (verified),
         # whether busy, blocked, or idle/done. So all of them are "live" and need
         # stop / fork / attach. Only truly-closed sessions resume directly.
@@ -1835,16 +2072,23 @@ class App:
                     and c["id"] not in already and c["id"] not in tried]
         if not children:
             return                            # fast path: nothing to do (the norm)
+        named = {}
+        for p in chats:
+            named.setdefault(p.get("ai_title") or p.get("title"), []).append(p)
         for child in children:
             tried.add(child["id"])
             ckey = child.get("ai_title") or child.get("title")
-            cands = [p for p in chats
+            cands = [p for p in named[ckey]
                      if p["id"] != child["id"]
                      and p["id"] not in smap
-                     and (p.get("ai_title") or p.get("title")) == ckey
                      and project_key_for(p, tags) == project_key_for(child, tags)
                      and p["mtime"] <= child["mtime"]]
             if not cands:
+                continue
+            # Same child, same candidates as an earlier start: same answer (no).
+            sig = " ".join(sorted(f"{p['id']}:{p['size'].bit_length()}"
+                                  for p in cands + [child]))
+            if self.lineage.tried(child["p"], sig):
                 continue
             kid_uuids = _all_uuids(child["path"])
             if not kid_uuids:
@@ -1866,62 +2110,30 @@ class App:
             by_id = {c["id"]: c for c in self.all_chats}
             for sid, when in list(paused.items()):
                 c = by_id.get(sid)
-                if c and isinstance(when, (int, float)) and _typed_since(c["path"], when):
+                look = (sid, when, c["size"] if c else 0)
+                if not c or look in self._paused_seen:
+                    continue
+                self._paused_seen.add(look)
+                if isinstance(when, (int, float)) and _typed_since(c["path"], when):
                     paused = _json_set(PAUSED_STORE, sid, None)
         return paused
 
-    def rescan(self):
+    def rescan(self, full=False):
         """Re-scan ~/.claude/projects for chat files and refresh self.all_chats.
         Incremental: a chat's title/cwd never change once written, so we only
         parse files that are new or whose mtime moved, and reuse cached parses
         otherwise. This is what lets one claude-c instance pick up chats created
         by ANOTHER instance (or by `n` here) without a manual reload. Returns the
         set of session ids that newly appeared since the last scan."""
-        cache = self._chat_cache
-        seen = set()
-        new_ids = set()
-        if PROJECTS_DIR.exists():
-            for proj in PROJECTS_DIR.iterdir():
-                if not proj.is_dir():
-                    continue
-                for f in proj.glob("*.jsonl"):
-                    p = str(f)
-                    seen.add(p)
-                    try:
-                        mtime = f.stat().st_mtime
-                    except OSError:
-                        continue
-                    cached = cache.get(p)
-                    if cached is not None:
-                        cached["mtime"] = mtime  # touch; title/cwd are stable
-                        continue
-                    c = parse_chat(f)
-                    if c:
-                        cache[p] = c
-                        new_ids.add(c["id"])
-        for host, root in remote_project_roots():
-            for proj in root.iterdir():
-                if not proj.is_dir():
-                    continue
-                for f in proj.glob("*.jsonl"):
-                    p = str(f)
-                    seen.add(p)
-                    try:
-                        mtime = f.stat().st_mtime
-                    except OSError:
-                        continue
-                    cached = cache.get(p)
-                    if cached is not None:
-                        cached["mtime"] = mtime
-                        continue
-                    c = parse_chat(f)
-                    if c:
-                        c["host"] = host
-                        cache[p] = c
-                        new_ids.add(c["id"])
-        for p in list(cache):  # drop files that were deleted on disk
-            if p not in seen:
-                del cache[p]
+        new_ids, members, moved = _FILES.refresh(full, self._agents if not full else ())
+        cache = _FILES.chats
+        if members:
+            self._members += 1
+        inputs = (self._members, self.store, self.tags, self.superseded_map)
+        if (not moved and self._scan_in
+                and all(_same(a, b) for a, b in zip(inputs, self._scan_in))):
+            return new_ids                    # nothing changed: the usual case
+        self._rows = None
         # Link any auto-compact continuation to the chat it came from, so Claude
         # silently splitting a full chat doesn't leave a duplicate on the board.
         self._autolink_compacts(cache)
@@ -1977,6 +2189,8 @@ class App:
                         hidden.add(old)
                     else:
                         kept.add(old)
+        if hidden != self.superseded:
+            self._members += 1                # the board's list itself changed
         self.superseded = hidden
         self.kept_superseded = kept
         # A chat that moved to a server shows once: the server copy wins over the
@@ -1985,28 +2199,44 @@ class App:
         self.all_chats = sorted(
             (c for c in cache.values() if c["id"] not in hidden
              and (c.get("host") or c["id"] not in remote_ids)),
-            key=lambda c: c["mtime"], reverse=True)
+            key=lambda c: (c["mtime"], c["p"]), reverse=True)
+        self._scan_in = (self._members, self.store, self.tags, self.superseded_map)
         return new_ids
 
     def _fold_same_name(self):
         """Work out self.folded. Writes no board state: categories, stars and
         links stay as they are, so 'a' shows every copy exactly as it was."""
-        seen, groups = load_seen_titles(), {}
-        for c in self.all_chats:
-            name = " ".join(self.display_title(c, seen).split()).casefold()
-            groups.setdefault((project_key_for(c, self.tags), name), []).append(c)
-        groups = [g for g in groups.values() if len(g) > 1]
+        seen = load_seen_titles()
         keep = set(load_badges()) | set(self.paused)  # role chats and parked chats
         # A chat being opened by id (session restore) must be on the board.
         want = None if self._positioned else self._want_select
+        inputs = (self._members, seen, keep, want, self.names, self.tags, self.cnames,
+                  {k: r.get("name") for k, r in self._agents.items()}, self.superseded_map)
+        if not (self._fold_in and all(_same(a, b) for a, b in zip(inputs, self._fold_in))):
+            self._fold_in = inputs
+            groups = {}
+            for c in self.all_chats:
+                name = " ".join(self.display_title(c, seen).split()).casefold()
+                groups.setdefault((project_key_for(c, self.tags), name), []).append(c)
+            self._groups = [g for g in groups.values() if len(g) > 1]
+            self._group_memo = {}
         folded = {}
-        for members in groups:
+        for gi, members in enumerate(self._groups):
+            # Work a group out again only when one of its transcripts changed.
+            sig = [c["mtime"] for c in members], [c["size"] for c in members]
+            memo = self._group_memo.get(gi)
+            if memo and memo[0] == sig:
+                folded.update(memo[1])
+                continue
+            part = {}
+            self._group_memo[gi] = (sig, part)
             for copies in self.lineage.components(members, self.superseded_map):
                 newest = max(copies, key=self.lineage.recency)["id"]
                 for c in copies:
                     sid = c["id"]
                     if sid != newest and sid not in keep and not (want and sid.startswith(want)):
-                        folded[sid] = newest
+                        part[sid] = newest
+            folded.update(part)
         # A recorded continuation with a DIFFERENT name folds its predecessor too,
         # once the continuation is the one in use (typed in, or spoke, later than
         # old). 14 Dec 2026: an old chat sat for days beside the renamed chat that
@@ -2027,7 +2257,12 @@ class App:
             ro, rn = self.lineage.recency(c), self.lineage.recency(n)
             if rn[0] and rn[:2] > ro[:2]:
                 folded[old] = folded.get(n["id"], n["id"])
+        if folded != self.folded:
+            self._rows = None
         self.folded = folded
+        self._older = {}                      # newest copy -> its folded older ones
+        for old, new in folded.items():
+            self._older.setdefault(new, []).append(old)
         self.lineage.save()
 
     def unique_fork_name(self, title):
@@ -2091,7 +2326,7 @@ class App:
         p = self.project_settings_path(key)
         if not p:
             return None
-        perms = _load_json(p).get("permissions")
+        perms = _load_cached(p).get("permissions")
         return perms.get("defaultMode") if isinstance(perms, dict) else None
 
     def set_default_mode(self, key, mode):
@@ -2167,10 +2402,8 @@ class App:
         and the effective project of every chat (its tag override, or else its
         folder)."""
         keys = set(self.projects_added)
-        for c in self.all_chats:
-            k = project_key_for(c, self.tags)
-            if k and k != "(unknown)":
-                keys.add(k)
+        keys.update({project_key_for(c, self.tags) for c in self.all_chats})
+        keys -= {None, "", "(unknown)"}
         ordered = sorted(keys, key=lambda k: self.project_name(k).lower())
         return [(None, "All projects (no filter)")] + [(k, self.project_name(k))
                                                        for k in ordered]
@@ -2211,7 +2444,17 @@ class App:
         self.active_project = path
         self._save_projects()
 
-    def _draw_projects(self, items, sel):
+    def _project_counts(self):
+        """Project key -> how many chats it shows."""
+        out = {}
+        for c in self.all_chats:
+            if ((self.show_older or c["id"] not in self.folded)
+                    and (self.show_hidden or c["id"] not in self.hidden_ids)):
+                k = project_key_for(c, self.tags)
+                out[k] = out.get(k, 0) + 1
+        return out
+
+    def _draw_projects(self, items, sel, counts):
         self.stdscr.erase()
         h, w = self.stdscr.getmaxyx()
         head = " Projects "
@@ -2242,10 +2485,7 @@ class App:
             if path is None:
                 detail = "show every chat"
             else:
-                cnt = sum(1 for c in self.all_chats
-                          if project_key_for(c, self.tags) == path
-                          and (self.show_older or c["id"] not in self.folded)
-                          and (self.show_hidden or c["id"] not in self.hidden_ids))
+                cnt = counts.get(path, 0)
                 if os.path.isabs(path):
                     detail = f"{path}   ({cnt})"
                 else:
@@ -2284,12 +2524,14 @@ class App:
         """Modal projects view: switch active project, add a folder, rename,
         remove. Active project filters the board and is the cwd for new chats."""
         sel = 0
+        items = None    # moving the cursor changes nothing, so it recounts nothing
         try:
             while True:
                 self.stdscr.timeout(-1)
-                items = self.panel_project_list()
+                if items is None:
+                    items, counts = self.panel_project_list(), self._project_counts()
                 sel = max(0, min(sel, len(items) - 1))
-                self._draw_projects(items, sel)
+                self._draw_projects(items, sel, counts)
                 k = self.stdscr.getch()
                 if k in (ord("q"), ord("p"), ord("P")):
                     # 'p' toggles the panel shut again — back to the project you
@@ -2315,17 +2557,20 @@ class App:
                     continue
                 if k in (curses.KEY_UP, ord("k")):
                     sel -= 1
+                    continue
                 elif k in (curses.KEY_DOWN, ord("j")):
                     sel += 1
-                elif k in (curses.KEY_ENTER, 10, 13):
-                    self.active_project = items[sel][0]
+                    continue
+                shown, items = items, None
+                if k in (curses.KEY_ENTER, 10, 13):
+                    self.active_project = shown[sel][0]
                     self._save_projects()
                     self.sel = 0
                     return
                 elif k in (ord("n"), ord("N")):
                     self._add_project()
                 elif k in (ord("o"), ord("O")):
-                    path = items[sel][0]
+                    path = shown[sel][0]
                     if not path:
                         self.message = "Pick a project first to set its mode"
                     else:
@@ -2333,7 +2578,7 @@ class App:
                 elif k in (ord("c"), ord("C")):
                     # Don't like the shade this project drew? Take the next
                     # free one. It sticks until you press c again.
-                    path = items[sel][0]
+                    path = shown[sel][0]
                     if not path:
                         self.message = "'All projects' has no color"
                     elif not projcolor:
@@ -2348,7 +2593,7 @@ class App:
                 elif k in (ord("h"), ord("H")):
                     # Toggle: hide the selected project (it and its chats drop
                     # out of the board), or unhide it if it's already hidden.
-                    path = items[sel][0]
+                    path = shown[sel][0]
                     if path is None:
                         self.message = "Can't hide 'All projects'"
                     elif path in self.hidden_projects:
@@ -2369,7 +2614,7 @@ class App:
                                     if self.show_hidden else "Hiding hidden projects")
                     sel = 0
                 elif k in (ord("r"), ord("R")):
-                    path = items[sel][0]
+                    path = shown[sel][0]
                     if not path:
                         self.message = "Can't rename 'All projects'"
                     else:
@@ -2380,7 +2625,7 @@ class App:
                             self._save_projects()
                             self.message = "Project renamed"
                 elif k in (ord("d"), ord("D")):
-                    path = items[sel][0]
+                    path = shown[sel][0]
                     if path is None:
                         self.message = "Can't remove 'All projects'"
                     else:
@@ -2472,6 +2717,13 @@ class App:
         return groups
 
     def build_rows(self):
+        """The board's rows, worked out again only after something changed: any
+        key but a cursor move, or new data on a tick (both set _rows to None)."""
+        if self._rows is None:
+            self._rows = self._build_rows()
+        return self._rows
+
+    def _build_rows(self):
         """Flat list of display rows. Each row is (kind, payload). The second
         return value `nav` lists the indices of selectable rows — both headers
         (so you can collapse/expand) and chats. Collapsed categories hide their
@@ -2479,6 +2731,7 @@ class App:
         rows = []
         nav = []  # indices into rows that the cursor can land on
         groups = self.grouped()
+        self._counts = {cat: len(members) for cat, members in groups.items()}
         for cat in DISPLAY_ORDER:
             members = groups[cat]
             if cat == UNCATEGORIZED and not members:
@@ -2498,6 +2751,7 @@ class App:
         reset_tty_modes()  # again, now curses is up: nothing may re-arm the mouse
         curses.curs_set(0)
         setup_colors()
+        curses.set_escdelay(50)   # ncurses sits on a lone Esc for a full second
         self.stdscr.timeout(350)  # wake often so the running-dot animates smoothly
         curses.flushinp()  # drop any keys buffered before the board opened
         # Ctrl+S (marked-only) is XOFF to the terminal driver by default, so it
@@ -2680,6 +2934,8 @@ class App:
                 # instance (or by `n` here) without a manual reload.
                 self._scan_ts = now
                 sel_chat = self.selected_chat(nav)
+                before = (self.store, self.starred, self.special, self.hidden_ids,
+                          self.moved, self.tags)
                 self.store = load_store()
                 self.names = load_names()
                 self.starred = load_starred()
@@ -2689,25 +2945,39 @@ class App:
                 self.moved = load_moved()
                 self.tags = load_project_tags()
                 self.superseded_map = load_superseded()  # rescan() resolves & sets self.superseded
+                if not all(_same(a, b) for a, b in zip(before, (
+                        self.store, self.starred, self.special, self.hidden_ids,
+                        self.moved, self.tags))):
+                    self._rows = None
                 new_ids = self.rescan()
-                if sel_chat:  # keep the cursor on the same chat as rows shift
+                if sel_chat and self._rows is None:  # keep the cursor on the same chat as rows shift
                     self._reselect_id = sel_chat["id"]
                 if new_ids:
                     self.refresh_live(force=True)
                     self._live_ts = now
                 self._fold_same_name()
-            if now - self._live_ts > 1.0:
+                if sel_chat and self._rows is None:
+                    self._reselect_id = sel_chat["id"]
+            if now - self._live_ts > 1.0 or _AGENTS.ts != self._agents_ts:
                 self.refresh_live()
                 self._live_ts = now
             return True
         self.message = ""
-        if ch in (ord("q"),):
-            return False
-        elif ch in (curses.KEY_DOWN, ord("j")):
+        if ch not in (curses.KEY_DOWN, ord("j"), curses.KEY_UP, ord("k")):
+            try:
+                return self._handle_command(ch, nav)
+            finally:
+                self._rows = None
+        if ch in (curses.KEY_DOWN, ord("j")):
             if nav:
                 self.sel = min(self.sel + 1, len(nav) - 1)
-        elif ch in (curses.KEY_UP, ord("k")):
+        else:
             self.sel = max(self.sel - 1, 0)
+        return True
+
+    def _handle_command(self, ch, nav):
+        if ch in (ord("q"),):
+            return False
         elif ch in (ord(" "),):  # Space — collapse/expand the section header
             cat = self.selected_header(nav)
             if cat:
@@ -2954,7 +3224,7 @@ class App:
         # as a chip filled with THAT project's own color, so a glance at the top
         # of the screen tells you which project you're in even before you read it.
         # "All projects" keeps the old black-on-white bar (no single color to use).
-        prefix = f"{title}— {len(self.visible_chats())} chats   "
+        prefix = f"{title}— {sum(self._counts.values())} chats   "
         self.stdscr.addstr(0, 0, prefix[: w - 1], curses.A_BOLD)
         pcolor = self.project_color(self.active_project)
         x = _dwidth(prefix)
@@ -3016,7 +3286,7 @@ class App:
                 # since been superseded, and showing a stale DONE DONE over a chat that is
                 # mid-work is exactly the wrong thing to tell someone who closes on the tag.
                 if self.live.get(payload["id"]) != "running":
-                    tag = last_status_tag(payload["id"])
+                    tag = last_status_tag(payload["id"], payload["path"])
                     if tag:
                         footer.append((_clamp(tag, w - 2), curses.A_BOLD))
         footer_h = max(1, len(footer))
@@ -3034,8 +3304,7 @@ class App:
             line_y = y
             y += 1
             if kind == "header":
-                cnt = sum(1 for c in self.visible_chats()
-                          if self.category_of(c["id"]) == payload)
+                cnt = self._counts[payload]
                 arrow = "▸" if payload in self.collapsed else "▾"
                 is_sel = nav and idx == nav[self.sel]
                 text = f"{arrow} {payload}  ({cnt})"
@@ -3064,7 +3333,7 @@ class App:
                 t = self.display_title(c)
                 if c.get("host"):  # runs on another machine (opens over ssh)
                     t = "[srv] " + t
-                older = [o for o, n in self.folded.items() if n == c["id"]]
+                older = self._older.get(c["id"])
                 if older and not self.show_older:
                     busy = sum(self.live.get(o) == "running" for o in older)
                     t += f"  (+{len(older)} older" + (f", {busy} running)" if busy else ")")
