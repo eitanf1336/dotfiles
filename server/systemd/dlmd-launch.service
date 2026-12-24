@@ -1,0 +1,10 @@
+[Unit]
+Description=Don't Let Me Down launch: hand the day's posts to chat agent-focusrace2
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/bin/bash -c 'exec "$HOME/.local/state/agent-focusrace2/relay.sh" --say "$(cat "$HOME/code/SmallProjects/dontletmedown/launch-prompt.txt")"'
+TimeoutStartSec=30min

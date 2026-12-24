@@ -1,0 +1,10 @@
+[Unit]
+Description=Don't Let Me Down launch, 28 Dec 2026 to 1 Jan 2027 at 16:00 (ends by itself)
+
+[Timer]
+OnCalendar=2026-12-28..31 16:00:00
+OnCalendar=2027-01-01 16:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
