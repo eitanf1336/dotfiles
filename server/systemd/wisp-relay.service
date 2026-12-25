@@ -1,0 +1,13 @@
+[Unit]
+Description=Wisp relay (agent-robots, was agent-cobots/agent3): messages starting with "agent-robots" or "ar" in the "Claude Wisp" WhatsApp group, or "agent-robots ..." in My Claude, go into the robots chat on the laptop (8fd9f833)
+After=network-online.target whatsapp-bridge.service
+
+[Service]
+Type=simple
+Environment=PATH=%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/state/agent3/relay-wisp.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

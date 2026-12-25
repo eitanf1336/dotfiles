@@ -1,0 +1,3 @@
+Used by: ervin-relay.service (user unit on the server). Sends what Eitan writes in the "Claude Wisp" WhatsApp group (and "agent-ervin ..." in My Claude) into the Ervin build chat on the laptop (b5e78ef8, was 6ebac724).
+Owner: agent-ervin. Source of these files: ~/code/linux-setup/server/agent-ervin on the laptop.
+Can be deleted when: that unit is disabled and Eitan says yes.
