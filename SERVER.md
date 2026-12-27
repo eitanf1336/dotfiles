@@ -83,6 +83,8 @@ Eitan has two Linux machines on one Tailscale network:
   `publish-watch.timer` (15 Dec 2026, 23:00 Israel) runs `SurfStatus/scripts/ops/publish-watch.py`: a READ-only
   daily check of the SurfStatus queue; reports what posted to the Surf Status group, problems also to My Claude.
   `publish-nag.timer` (09/13/17/21) re-sends any still-open problem to My Claude; silent when all is well.
+- `claude-login-watch.timer` (server AND laptop): a Claude login ends on a fixed date; this warns in My Claude
+  5 d, 2 d, 1 d and 6 h before, and when one is dead. State: `claude-login-watch --show`.
 - Deed job: see `~/fleet-staging/deed-cutover.sh` (moves the deed chat, watcher, canary, push-limits and the
   deed login to the server; after it, `claude-c-deed` opens the deed board ON the server over ssh).
 
