@@ -1,0 +1,7 @@
+[Unit]
+Description=Warn on WhatsApp days before a Claude login ends, and at once when one is dead
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env python3 %h/.local/bin/claude-login-watch
+Nice=10

@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""claude-login-watch: warn on WhatsApp BEFORE a Claude login ends, and at once when one is dead.
+
+A Claude login has a hard end date that no refresh can move, so only a browser sign-in helps.
+On 27 Dec 2026 the server's login ended silently and My Claude and FocusRace did not answer.
+Runs every 10 minutes on the laptop and the server. Never prints or sends a token.
+  claude-login-watch           check, send what is due
+  claude-login-watch --show    print the state only, send nothing
+"""
+import json, os, socket, sys, time, urllib.request
+
+HOME = os.path.expanduser("~")
+GROUP = "120363410856554324@g.us"            # My Claude
+STATE = f"{HOME}/.local/state/claude-login-watch.json"
+STEPS = [5 * 86400, 2 * 86400, 86400, 6 * 3600]  # warn once at each
+DEAD_AGAIN = 3 * 3600
+MACHINE = "server" if "server" in socket.gethostname() else "laptop"
+
+def login(path):
+    try:
+        d = json.load(open(path))
+    except FileNotFoundError:
+        return None
+    except (ValueError, OSError):
+        return {"blank": True, "ends": 0}
+    o = d.get("claudeAiOauth", d)
+    ends = (o.get("refreshTokenExpiresAt") or 0) / 1000
+    return {"blank": not (o.get("accessToken") or o.get("refreshToken")), "ends": ends}
+
+def live_slot():
+    try:
+        mail = (json.load(open(f"{HOME}/.claude.json")).get("oauthAccount") or {}).get("emailAddress")
+    except (OSError, ValueError):
+        return None
+    base = f"{HOME}/.claude/accounts"
+    for n in sorted(os.listdir(base)) if os.path.isdir(base) else []:
+        try:
+            if mail and mail in open(f"{base}/{n}/identity.json").read():
+                return n
+        except OSError:
+            pass
+    return None
+
+def left(s):
+    return f"{int(s // 86400)} days" if s >= 2 * 86400 else f"{max(1, int(s // 3600))} hours"
+
+def main():
+    now, live = time.time(), live_slot()
+    found = {"live": login(f"{HOME}/.claude/.credentials.json")}
+    base = f"{HOME}/.claude/accounts"
+    for n in sorted(os.listdir(base)) if os.path.isdir(base) else []:
+        if n not in (live, "deed", "backups") and os.path.isdir(f"{base}/{n}") and not n.startswith("."):
+            found[n] = login(f"{base}/{n}/credentials.json")   # deed has its own watch
+    if "--show" in sys.argv:
+        for n, l in found.items():
+            print(n, f"({live})" if n == "live" else "", l and ("BLANK" if l["blank"] else "ok"),
+                  l and l["ends"] and time.strftime("%d %b %H:%M", time.localtime(l["ends"])))
+        return
+    try:
+        state = json.load(open(STATE))
+    except (OSError, ValueError):
+        state = {}
+    out = []
+    for n, l in found.items():
+        if not l:
+            continue
+        who = live or "main" if n == "live" else n
+        s = state.setdefault(n, {})
+        dead = l["blank"] or (l["ends"] and l["ends"] <= now)
+        if n == "live" and dead:
+            # two checks in a row, so a swap or a refresh in progress is not an alarm
+            s["bad"] = s.get("bad", 0) + 1
+            if s["bad"] >= 2 and now - s.get("dead_sent", 0) > DEAD_AGAIN:
+                out.append((s, {"dead_sent": now}, f"The Claude login '{who}' on the {MACHINE} is DEAD. Chats there get your messages but cannot answer until you sign in again."))
+            continue
+        s["bad"] = 0
+        if not l["ends"]:
+            continue
+        if s.get("ends") != l["ends"]:
+            s.clear(); s["ends"] = l["ends"]
+        rest = l["ends"] - now
+        if rest <= 0:
+            continue
+        due = [x for x in STEPS if rest <= x]
+        if due and due[-1] < s.get("step", 1e12):
+            when = time.strftime("%a %d %b %H:%M", time.localtime(l["ends"]))
+            out.append((s, {"step": due[-1]}, f"The Claude login '{who}' on the {MACHINE} ends in {left(rest)} ({when}). Sign in again before that, or its chats stop answering."))
+    if out:
+        text = "🤖 " + "\n".join(t for _, _, t in out)
+        body = json.dumps({"recipient": GROUP, "message": text}).encode()
+        req = urllib.request.Request("http://localhost:8080/api/send", data=body, headers={"Content-Type": "application/json"})
+        try:
+            ok = json.load(urllib.request.urlopen(req, timeout=20)).get("success")
+        except (OSError, ValueError) as e:
+            ok = False; print("could not send, will retry:", e, file=sys.stderr)
+        if ok:
+            for s, mark, t in out:
+                s.update(mark); print(t)
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    tmp = STATE + ".tmp"
+    json.dump(state, open(tmp, "w")); os.replace(tmp, STATE)
+
+main()
