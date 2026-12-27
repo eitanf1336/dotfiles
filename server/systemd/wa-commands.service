@@ -1,0 +1,14 @@
+[Unit]
+Description=WhatsApp agent commands: /commands /list /default /shortcut from Eitan in every Claude group; edits ~/.local/state/wa-agents.json (the routing registry every relay watcher reads) and answers in the group (27 Dec 2026)
+After=network-online.target whatsapp-bridge.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=PATH=%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 -u %h/.local/state/wa-commands/wa-commands.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

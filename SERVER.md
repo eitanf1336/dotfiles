@@ -43,6 +43,7 @@ Eitan has two Linux machines on one Tailscale network:
   `whatclaude` (:8090), doctor/assist timers, `surf-report.timer`, `facing-report-check.timer` (SurfStatus readers' "wrong direction?" reports, verdict to the Surf Status group), `ai-detect-*` timers.
   The laptop has a READ-ONLY mirror of messages.db (`wa-mirror.timer`, ~30 s lag) and a guard file
   `~/.config/whatsapp-claude/REMOTE` that stops any laptop bridge from starting. Never start a bridge on the laptop.
+- WhatsApp agent routing (27 Dec 2026): ONE registry `~/.local/state/wa-agents.json` says which agent chats can be called in each Claude group, their shortcuts and the default; every relay watcher (and `watch-mainchat.py`) builds its SQL from it via `~/.local/state/wa-commands/wa_route.py` (old hardcoded filter = fallback). `wa-commands.service` answers his `/commands`, `/list`, `/default <agent>`, `/shortcut <agent> <short>` in any of those groups and edits the registry. Undo one command: `cp wa-agents.json.prev wa-agents.json`. Full story and rollback: `~/.local/state/wa-commands/REPORT.md`.
 - PolyArena daily: `polyarena-daily.timer` runs `bin/arena-daily` at 05:00 (first run: one-off polyarena-daily-once.timer, 26 Sep 11:00) (live bots first, sleeps through the Claude limit and
   retries the same day). After each session `bin/arena-inbox` posts numbered `📊 Message N` items (passages, money asks, questions)
   to the "PolyArena" WhatsApp group; `polyarena-whatsapp.service` (a second bot.py, cwd PolyArena, guide WHATSAPP-LISTENER.md)
