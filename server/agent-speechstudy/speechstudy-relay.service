@@ -1,0 +1,14 @@
+[Unit]
+Description=Speech study relay (TEMPORARY, 28 to 30 Dec 2026): every message of his in the "Technion Claude" WhatsApp group goes into the speech study chat 677bc6ea on this server; disables itself at the end
+After=network-online.target whatsapp-bridge.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=PATH=%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/state/agent-speechstudy/relay-speechstudy.sh
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
