@@ -1,0 +1,3 @@
+Used by: dontletmedown-relay.service (user unit on the server). Types what Eitan writes in the "FocusRace" WhatsApp group starting with "agent-dontletmedown" or "a3" into the Don't Let Me Down chat (bb8f99bf, tmux chat-bb8f99bf on the server).
+Owner: agent-dontletmedown. Source of these files: ~/code/linux-setup/server/agent-dontletmedown on the laptop.
+Can be deleted when: that unit is disabled and Eitan says yes.
