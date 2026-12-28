@@ -1,0 +1,543 @@
+#!/usr/bin/env python3
+"""wa-add-agent: put a Claude chat into a WhatsApp group with one command (server only).
+
+  wa-add-agent agent-x --chat <session-id or title> --group <name or jid> [--shortcut a3] [--default] [--about "..."]
+  wa-add-agent agent-x --group <other group> [--shortcut x]    already known agent: only joins the group
+  wa-add-agent agent-x --chat <id>                             its chat changed or moved machine: point there
+  wa-add-agent --remove agent-x --group <group> [--new-default agent-y]
+  wa-add-agent agent-x --migrate                               move an old hand-made relay onto the shared engine
+  add --dry-run to any of them: says what it would do, changes nothing.
+
+Finds the chat on the server or the laptop, makes a relay folder + systemd unit from the shared engine
+(~/.local/state/wa-relay), edits the registry wa-agents.json (undo: wa-agents.json.prev), checks it, starts the unit
+and prints one verdict line starting OK or FAILED. Doc: ~/.local/state/WA-AGENTS.md"""
+import argparse, concurrent.futures, copy, glob, json, os, re, shlex, shutil, sqlite3, subprocess, sys, time
+
+HOME = os.path.expanduser("~")
+STATE = os.path.join(HOME, ".local/state")
+RELAY = os.path.join(STATE, "wa-relay")
+UNITS = os.path.join(HOME, ".config/systemd/user")
+DB = os.environ.get("WA_DB", os.path.join(HOME, "code/claude-stuff/whatsapp-mcp/whatsapp-bridge/store/messages.db"))
+UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+class Stop(Exception):
+    pass
+
+
+# ---------- finding the chat (this part also runs on the laptop, piped through ssh) ----------
+
+def munge(path):
+    return re.sub(r"[^A-Za-z0-9]", "-", path)
+
+
+def last_title(path):
+    """The last custom title (or automatic name) near the end of a transcript."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, os.fstat(f.fileno()).st_size - 300000))
+            data = f.read()
+    except OSError:
+        return None
+    for key in (b"customTitle", b"agentName", b"aiTitle"):
+        m = re.findall(rb'"%s":("(?:[^"\\]|\\.)*")' % key, data)
+        if m:
+            try:
+                return json.loads(m[-1])
+            except ValueError:
+                pass
+    return None
+
+
+def chat_cwd(path):
+    """Folder to resume the chat in: the first cwd in it that matches its projects folder."""
+    want = os.path.basename(os.path.dirname(path))
+    with open(path, "rb") as f:
+        for n, line in enumerate(f):
+            for c in re.findall(rb'"cwd":("(?:[^"\\]|\\.)*")', line):
+                c = json.loads(c)
+                if munge(c) == want:
+                    return c
+            if n > 20000:
+                break
+    return None
+
+
+def find_local(want, deep):
+    """Chats on this machine that `want` (session id, its first 8+ characters, or a title) names.
+    A title is looked up among the sessions `claude agents` knows; deep = in the end of every transcript
+    (up to a minute on the server's disk)."""
+    env = dict(os.environ, PATH=f"{HOME}/.local/bin:{HOME}/bin:/usr/local/bin:" + os.environ.get("PATH", "/usr/bin:/bin"))
+    try:
+        live = json.loads(subprocess.run(["claude", "agents", "--json"], capture_output=True, text=True, timeout=40,
+                                         env=env, stdin=subprocess.DEVNULL).stdout or "[]")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        live = []
+    live = {a.get("sessionId"): a for a in live if a.get("sessionId")}
+    root, w = os.path.join(HOME, ".claude/projects"), want.strip().lower()
+    if re.fullmatch(r"[0-9a-f]{8}[0-9a-f-]*", w):
+        ids = {os.path.basename(f)[:-6] for f in glob.glob(f"{root}/*/{w}*.jsonl")}
+    else:
+        ids = {i for i, a in live.items() if (a.get("name") or "").strip().lower() == w}
+        if deep:
+            files = [f for f in glob.glob(f"{root}/*/*.jsonl") if os.path.getsize(f) > 20000]
+            files.sort(key=os.path.getmtime, reverse=True)
+            with concurrent.futures.ThreadPoolExecutor(8) as ex:
+                for f, t in zip(files, ex.map(last_title, files)):
+                    if t and t.strip().lower() == w:
+                        ids.add(os.path.basename(f)[:-6])
+    out = []
+    for i in ids:
+        files = glob.glob(f"{root}/*/{i}.jsonl")
+        if not UUID.fullmatch(i) or not files:
+            continue
+        f = max(files, key=os.path.getmtime)
+        a = live.get(i, {})
+        out.append({"id": i, "projects": os.path.dirname(f), "cwd": chat_cwd(f), "mtime": os.path.getmtime(f),
+                    "live": bool(a.get("pid")), "title": a.get("name") or last_title(f)})
+    return out
+
+
+def find_laptop(want, deep):
+    with open(os.path.realpath(__file__), encoding="utf-8") as f:
+        src = f.read()
+    try:
+        r = subprocess.run(["ssh", "-o", "ConnectTimeout=8", "-o", "BatchMode=yes", "laptop",
+                            f"python3 - --find-local{'-deep' if deep else ''} " + shlex.quote(want)],
+                           input=src, capture_output=True, text=True, timeout=120)
+        return json.loads(r.stdout) if r.returncode == 0 else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def find_chat(want):
+    """-> chat dict with "where". Same chat on both machines: the live copy wins, then the newer transcript."""
+    for deep in (False, True):
+        with concurrent.futures.ThreadPoolExecutor(2) as ex:
+            a, b = ex.submit(find_local, want, deep), ex.submit(find_laptop, want, deep)
+            here, there = a.result(), b.result()
+        if here or there:
+            break
+    if there is None:
+        print("note: the laptop is not reachable, looked on the server only", file=sys.stderr)
+        if not any(c["live"] for c in here):
+            raise Stop(f'the laptop is not reachable and "{want}" is not running on the server, cannot tell where it lives')
+    best = {}
+    for where, chats in (("server", here), ("laptop", there or [])):
+        for c in chats:
+            c["where"], o = where, best.get(c["id"])
+            if o and o["live"] and c["live"]:
+                raise Stop(f"chat {c['id']} runs on BOTH machines, stop one copy first")
+            if not o or (c["live"], c["mtime"]) > (o["live"], o["mtime"]):
+                best[c["id"]] = c
+    found = list(best.values())
+    if len(found) > 1 and sum(c["live"] for c in found) == 1:
+        found = [c for c in found if c["live"]]
+    if not found:
+        raise Stop(f'no chat called "{want}" on the server or the laptop')
+    if len(found) > 1:
+        raise Stop(f'"{want}" fits {len(found)} chats, use one id: ' + "; ".join(
+            f"{c['id']} ({c['where']}, {c['title']}, {time.strftime('%d %b %H:%M', time.localtime(c['mtime']))})"
+            for c in sorted(found, key=lambda c: -c["mtime"])[:6]))
+    c = found[0]
+    if not c["cwd"]:
+        raise Stop(f"cannot tell which folder chat {c['id']} runs in")
+    if re.search(r"\s", c["cwd"]):
+        raise Stop(f"the chat's folder has a space in its name ({c['cwd']}), the relay cannot handle that")
+    return c
+
+
+# ---------- registry and units ----------
+
+def libs():
+    import importlib.util
+    d = os.path.join(STATE, "wa-commands")
+    sys.path.insert(0, d)
+    import wa_route
+    spec = importlib.util.spec_from_file_location("wa_commands", os.path.join(d, "wa-commands.py"))
+    cmds = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cmds)
+    return wa_route, cmds
+
+
+def ctl(*a, check=True):
+    r = subprocess.run(["systemctl", "--user", *a], capture_output=True, text=True, timeout=120)
+    if check and r.returncode:
+        raise Stop(f"systemctl {' '.join(a)}: {r.stderr.strip()[:300]}")
+    return r.stdout.strip()
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def find_group(reg, text):
+    """-> (jid, name, is it already in the registry)."""
+    t = text.strip()
+    for j, g in reg["groups"].items():
+        if t == j or t.lower() == g.get("name", "").lower():
+            return j, g.get("name", j), True
+    c = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=10)
+    try:
+        rows = c.execute("SELECT jid, COALESCE(name,'') FROM chats WHERE jid LIKE '%@g.us' AND "
+                         "(jid=? OR lower(trim(name))=lower(?))", (t, t)).fetchall()
+        near = c.execute("SELECT name FROM chats WHERE jid LIKE '%@g.us' AND lower(name) LIKE '%'||lower(?)||'%' "
+                         "LIMIT 6", (t,)).fetchall()
+    finally:
+        c.close()
+    if len(rows) == 1:
+        j, n = rows[0]
+        return (j, reg["groups"][j].get("name", j), True) if j in reg["groups"] else (j, n or j, False)
+    if rows:
+        raise Stop(f'{len(rows)} groups are called "{t}", use the jid: ' + ", ".join(r[0] for r in rows))
+    raise Stop(f'no WhatsApp group "{t}"' + (". Close: " + ", ".join(r[0] for r in near) if near else ""))
+
+
+def conf_dir(key):
+    return os.path.join(RELAY, "agents", key)
+
+
+def unit_path(unit):
+    return os.path.join(UNITS, unit + ".service")
+
+
+def read_conf(key):
+    text = read(os.path.join(conf_dir(key), "conf"))
+    return dict(t.split("=", 1) for t in shlex.split(text, comments=True)) if text else None
+
+
+def write_conf(key, name, unit, chat, via):
+    short = key[6:]
+    c = {"NAME": name, "UNIT": unit, "VIA": "1" if via else "0", "WHERE": chat["where"], "S": chat["id"],
+         "P": chat["projects"], "CWD": chat["cwd"], "TAG": f"{short} relay", "TOKP": re.sub("[^a-z0-9]", "", short)[:6]}
+    for k in ("WA_AGENTS", "WA_DB", "WA_BRIDGE"):     # tests only: a fake registry, store and bridge
+        if os.environ.get(k):
+            c[k] = os.environ[k]
+    d = conf_dir(key)
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "conf.tmp"), "w", encoding="utf-8") as f:
+        f.write("# made by wa-add-agent, change it with wa-add-agent\n" +
+                "".join(f"{k}={shlex.quote(v)}\n" for k, v in c.items()))
+    os.replace(os.path.join(d, "conf.tmp"), os.path.join(d, "conf"))
+
+
+def write_unit(key, name, unit, chat):
+    text = f"""[Unit]
+Description=WhatsApp relay of {name}: his messages for it go into Claude chat {chat['id'][:8]} on the {chat['where']} (groups and shortcuts: wa-agents.json)
+After=network-online.target whatsapp-bridge.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=PATH=%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/state/wa-relay/relay.sh {key}
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+"""
+    with open(unit_path(unit), "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def start(unit):
+    ctl("daemon-reload")
+    ctl("enable", unit)
+    ctl("restart", unit)
+    time.sleep(3)                                # a relay that dies at once is "activating" by now
+    if ctl("is-active", unit, check=False) != "active":
+        raise Stop(f"{unit} does not stay up, see: journalctl --user -u {unit} -n 20")
+
+
+def drop_unit(unit, key):
+    """Stop and remove one relay made by this tool; its folder is kept under removed/."""
+    ctl("disable", "--now", unit, check=False)
+    if os.path.exists(unit_path(unit)):
+        os.remove(unit_path(unit))
+    ctl("daemon-reload", check=False)
+    if os.path.isdir(conf_dir(key)):
+        os.makedirs(os.path.join(RELAY, "removed"), exist_ok=True)
+        shutil.move(conf_dir(key), os.path.join(RELAY, "removed", f"{key}-{time.strftime('%Y%m%d-%H%M%S')}"))
+
+
+def script_of(unit):
+    m = re.search(r"path=(\S+)", ctl("show", unit, "-p", "ExecStart", check=False))
+    return m.group(1) if m else ""
+
+
+def legacy(unit):
+    """(folder, session id) of an old hand-made relay, from its script."""
+    path = script_of(unit)
+    m = re.search(r"^S=([0-9a-f-]{36})\s*$", read(path) or "", re.M)
+    if not m:
+        return None, None
+    d, s = os.path.dirname(path), m.group(1)
+    cur = (read(os.path.join(d, "relay-session")) or "").split()
+    if len(cur) >= 2 and cur[0] == s and UUID.fullmatch(cur[1]):
+        s = cur[1]                               # the chat went on in a resumed copy
+    return d, s
+
+
+def other_listeners(jid):
+    """Active relays outside the registry whose script names this group (temporary study relays)."""
+    units = ctl("list-units", "--no-legend", "--plain", "--state=active", "*relay*.service", check=False)
+    out = []
+    for u in [x.split(" ")[0] for x in units.split("\n") if x]:
+        p = script_of(u)
+        if "wa-relay" not in p and jid in (read(p) or ""):
+            out.append(u.removesuffix(".service"))
+    return out
+
+
+def check_shortcut(route, cmds, reg, jid, name, s):
+    if s and (not route.SAFE_SHORT.fullmatch(s) or s.startswith("agent")):
+        raise Stop('a shortcut is 2 to 12 letters or digits, not starting with "agent"')
+    if s:
+        why = cmds.clash(reg, jid, name, s)
+        if why:
+            raise Stop(f"shortcut not possible: {why}")
+    only = {"agents": reg["agents"], "groups": {jid: {"agents": {name: {}}}}}
+    for y, m in reg["groups"][jid]["agents"].items():       # and the new name against the others' shortcuts
+        for t in m.get("shortcuts", []):
+            if y != name and cmds.clash(only, jid, y, t):
+                raise Stop(f'the name {name} clashes with {y}\'s shortcut "{t}"')
+
+
+def add(a, route, cmds):
+    reg = route.load()
+    old, steps = copy.deepcopy(reg), []
+    name = re.sub(r"[\s_]+", "-", a.agent.strip().lower())
+    name = name if name.startswith("agent-") else "agent-" + name.removeprefix("agent").lstrip("-")
+    if not re.fullmatch(r"agent-[a-z0-9]+(-[a-z0-9]+)*", name):
+        raise Stop(f'"{a.agent}" is not a usable name (letters, digits and dashes)')
+    known = reg["agents"].get(name)
+    if not known:
+        for y in reg["agents"]:
+            if route.norm(name) in route.aliases(reg, y):
+                raise Stop(f"{name} is another spelling of {y}, use that name")
+        if not a.chat:
+            raise Stop(f"{name} is new, say which chat it is: --chat <session id or title>")
+        if not a.group:
+            raise Stop("say which group: --group <name or jid>")
+    elif not (a.group or a.chat or a.migrate):
+        raise Stop("nothing to do: give --group, --chat or --migrate")
+    if (a.shortcut or a.default) and not a.group:
+        raise Stop("--shortcut and --default need --group")
+
+    unit = known["unit"] if known else name[6:] + "-relay"
+    conf = read_conf(name)
+    on_engine = bool(conf and conf.get("UNIT") == unit)
+    if not known and os.path.exists(unit_path(unit)):
+        raise Stop(f"a unit {unit} already exists and is not {name}'s in the registry, pick another name")
+
+    jid = gname = g = None
+    member = {}
+    if a.group:
+        jid, gname, in_reg = find_group(reg, a.group)
+        if not in_reg:
+            reg["groups"][jid] = {"name": gname, "default": name, "skip": ["empty_no_media"], "agents": {}}
+            steps.append(f'"{gname}" becomes an agent group, {name} is its default')
+            for u in other_listeners(jid):
+                print(f'careful: {u} also listens in "{gname}", both will answer there', file=sys.stderr)
+        g = reg["groups"][jid]
+        member = dict(g["agents"].get(name, {"shortcuts": []}))
+
+    # Which relay serves it: the agent's own, or (old one-group relay, new group) an extra one on the shared engine.
+    jobs = []                                    # (folder key, unit, chat, via, folder to migrate from)
+    if a.migrate:
+        if not known or on_engine:
+            raise Stop(f"{name} is " + ("already on the shared engine" if on_engine else "not known"))
+        d, s = legacy(unit)
+        if not d:
+            raise Stop(f"cannot read the old relay {unit}")
+        if os.path.exists(os.path.join(d, "relay-pending")):
+            raise Stop(f"{unit} has a message waiting, try again when it is delivered")
+        jobs.append((name, unit, find_chat(a.chat or s), False, d))
+        steps.append(f"{unit} moves onto the shared engine, chat {jobs[0][2]['id'][:8]} on the {jobs[0][2]['where']}")
+    elif not known or on_engine:
+        if a.chat:
+            c = find_chat(a.chat)
+            if not known or (conf["S"], conf["WHERE"], conf["CWD"]) != (c["id"], c["where"], c["cwd"]):
+                jobs.append((name, unit, c, False, None))
+                steps.append(f"{unit} -> chat {c['id'][:8]} \"{c['title']}\" on the {c['where']}")
+    else:
+        key = name + "-extra"
+        extra, xconf = key[6:] + "-relay", read_conf(key)
+        served = jid and name in old["groups"].get(jid, {}).get("agents", {}) and not member.get("via")
+        if not a.group or (served and a.chat):
+            raise Stop(f"{name} runs on its old relay {unit}; to change its chat: --migrate --chat <id>")
+        if not served:
+            member["via"] = extra
+            if a.chat or not xconf:
+                s = a.chat or legacy(unit)[1]
+                if not s:
+                    raise Stop(f"cannot read which chat {unit} uses, add --chat <session id>")
+                c = find_chat(s)
+                if not xconf or (xconf["S"], xconf["WHERE"], xconf["CWD"]) != (c["id"], c["where"], c["cwd"]):
+                    jobs.append((key, extra, c, True, None))
+                    steps.append(f"{unit} only knows its own group, so {extra} serves the new one -> same chat "
+                                 f"{c['id'][:8]} on the {c['where']}")
+
+    if not known:
+        reg["agents"][name] = {"unit": unit, "where": jobs[0][2]["where"],
+                               "about": a.about or jobs[0][2]["title"] or name[6:], "aliases": []}
+    else:
+        if a.about:
+            reg["agents"][name]["about"] = a.about
+        if jobs and not jobs[0][3]:
+            reg["agents"][name]["where"] = jobs[0][2]["where"]
+    call = ""
+    if jid:
+        s = (a.shortcut or "").strip().lower()
+        g["agents"][name] = member
+        check_shortcut(route, cmds, reg, jid, name, s)
+        if s:
+            member["shortcuts"] = [s]
+        if a.default:
+            g["default"] = name
+        call = " or ".join(f'"{x} ..."' for x in [name] + member["shortcuts"])
+        if g["default"] == name:
+            call += ", or no name at all (it is the default)"
+        steps.append(f'{name} in "{gname}": {call}')
+    route.validate(reg)
+    for n in reg["agents"]:
+        route.where(reg, n)
+    for st in steps:
+        print(("would: " if a.dry_run else "  ") + st)
+    if a.dry_run:
+        print(f"OK (dry run): {name} can be set up like this, nothing was changed")
+        return
+    if reg == old and not jobs:
+        print(f"OK: {name} is already set up like that, nothing to change")
+        return
+
+    was, prev = {}, read(route.REG + ".prev")
+    try:
+        for key, u, c, v, src in jobs:
+            for p in (unit_path(u), os.path.join(conf_dir(key), "conf")):
+                was[p] = read(p)
+            if src:
+                ctl("stop", u)
+                os.makedirs(conf_dir(key), exist_ok=True)
+                for f in ("cursor", "relay-pending"):
+                    if os.path.exists(os.path.join(src, f)):
+                        shutil.copy2(os.path.join(src, f), conf_dir(key))
+                shutil.copy2(unit_path(u), os.path.join(conf_dir(key), "old-unit.service"))
+            write_conf(key, name, u, c, v)
+            write_unit(key, name, u, c)
+        if reg != old:
+            shutil.copy2(route.REG, route.REG + ".bak-wa-add-agent")
+            route.save(reg)
+        subprocess.run([sys.executable, os.path.join(STATE, "wa-commands/wa_route.py"), "check"], check=True,
+                       capture_output=True, text=True, timeout=30)
+        for _, u, *_ in jobs:
+            start(u)
+    except BaseException as e:                   # put everything back
+        if reg != old:
+            route.save(old)
+            if prev is not None:
+                with open(route.REG + ".prev", "w", encoding="utf-8") as f:
+                    f.write(prev)
+        for key, u, *_ in jobs:
+            if was.get(unit_path(u), "") is None:
+                drop_unit(u, key)
+        for p, text in was.items():
+            if text is not None:
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write(text)
+        ctl("daemon-reload", check=False)
+        for key, u, *_ in jobs:
+            if was.get(unit_path(u)):
+                ctl("restart", u, check=False)
+        why = (getattr(e, "stderr", "") or str(e) or type(e).__name__).strip()
+        raise Stop(f"{why} (everything put back as it was)")
+    where = reg["agents"][name]["where"]
+    if jid:
+        print(f'OK: {name} is live in "{gname}", call it with {call}. Chat on the {where}.')
+    else:
+        print(f"OK: {name} goes to chat {jobs[0][2]['id'][:8]} on the {where}, {jobs[0][1]} is running")
+
+
+def remove(a, route):
+    reg = route.load()
+    if not a.group:
+        raise Stop("say from which group: --group <name or jid>")
+    jid, gname, in_reg = find_group(reg, a.group)
+    name = route.find_agent(reg, jid, a.remove) if in_reg else None
+    if not name:
+        raise Stop(f'no agent "{a.remove}" in "{gname}"')
+    if not name.startswith("agent-"):
+        raise Stop(f"{name} is not something this tool may remove")
+    g = reg["groups"][jid]
+    m = g["agents"].pop(name)
+    msg = [f'{name} is out of "{gname}"']
+    if not g["agents"]:
+        del reg["groups"][jid]
+        msg.append("nobody is left there, so it is no agent group any more")
+    elif g.get("default") == name:
+        new = a.new_default and route.find_agent(reg, jid, a.new_default)
+        if not new:
+            raise Stop(f"{name} is the default there, say who takes over: --new-default <{' | '.join(g['agents'])}>")
+        g["default"] = new
+        msg.append(f"{new} is the default now")
+    drop = []
+    left = [x["agents"][name] for x in reg["groups"].values() if name in x["agents"]]
+    if m.get("via") and not any(x.get("via") == m["via"] for x in left):
+        drop.append((m["via"], name + "-extra"))
+    conf, unit = read_conf(name), reg["agents"][name].get("unit")
+    if not left and conf and conf.get("UNIT") == unit:
+        drop.append((unit, name))
+        del reg["agents"][name]
+        msg.append("it was in no other group, so its relay is removed too")
+    elif not left:
+        msg.append(f"it is in no group now; its old relay {unit} was left running")
+    route.validate(reg)
+    if a.dry_run:
+        print("OK (dry run), would do: " + "; ".join(msg) + (f"; stop {', '.join(u for u, _ in drop)}" if drop else ""))
+        return
+    for u, key in drop:
+        if os.path.exists(os.path.join(conf_dir(key), "relay-pending")):
+            raise Stop(f"{u} still has a message waiting for the chat, nothing was changed")
+    shutil.copy2(route.REG, route.REG + ".bak-wa-add-agent")
+    route.save(reg)
+    for u, key in drop:
+        drop_unit(u, key)
+    print("OK: " + "; ".join(msg))
+
+
+def main():
+    if len(sys.argv) == 3 and sys.argv[1] in ("--find-local", "--find-local-deep"):
+        print(json.dumps(find_local(sys.argv[2], sys.argv[1].endswith("deep"))))
+        return 0
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("agent", nargs="?")
+    p.add_argument("--chat")
+    p.add_argument("--group")
+    p.add_argument("--shortcut")
+    p.add_argument("--about")
+    p.add_argument("--default", action="store_true")
+    p.add_argument("--remove", metavar="AGENT")
+    p.add_argument("--new-default", metavar="AGENT")
+    p.add_argument("--migrate", action="store_true")
+    p.add_argument("--dry-run", action="store_true")
+    a = p.parse_args()
+    if bool(a.agent) == bool(a.remove):
+        p.error("name one agent (or --remove one)")
+    try:
+        if not os.path.exists(os.path.join(RELAY, "relay.sh")):
+            raise Stop("this runs on the server only")
+        route, cmds = libs()
+        remove(a, route) if a.remove else add(a, route, cmds)
+        return 0
+    except (Stop, ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as e:
+        print(f"FAILED: {e}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

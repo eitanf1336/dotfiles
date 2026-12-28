@@ -1,3 +1,5 @@
-Used by: dontletmedown-relay.service (user unit on the server). Types what Eitan writes in the "FocusRace" WhatsApp group starting with "agent-dontletmedown" or "a3" into the Don't Let Me Down chat (bb8f99bf, tmux chat-bb8f99bf on the server).
-Owner: agent-dontletmedown. Source of these files: ~/code/linux-setup/server/agent-dontletmedown on the laptop.
-Can be deleted when: that unit is disabled and Eitan says yes.
+Rollback copy only (since 28 Dec 2026 21:31). dontletmedown-relay.service now runs from ~/.local/state/wa-relay
+(shared engine, folder agents/agent-dontletmedown). Going back: cp ../wa-relay/agents/agent-dontletmedown/old-unit.service
+~/.config/systemd/user/dontletmedown-relay.service && systemctl --user daemon-reload && systemctl --user restart dontletmedown-relay
+Owner: agent-dontletmedown.
+Can be deleted when: the shared engine has delivered his a3 messages for a week (after 2027-01-05) and Eitan says yes.

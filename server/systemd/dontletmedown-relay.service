@@ -1,12 +1,12 @@
 [Unit]
-Description=Dontletmedown relay (agent-dontletmedown): his messages starting with "agent-dontletmedown" or "a3" in the "FocusRace" WhatsApp group go into the Don't Let Me Down chat on this server (bb8f99bf, tmux chat-bb8f99bf)
+Description=WhatsApp relay of agent-dontletmedown: his messages for it go into Claude chat bb8f99bf on the server (groups and shortcuts: wa-agents.json)
 After=network-online.target whatsapp-bridge.service
 Wants=network-online.target
 
 [Service]
 Type=simple
 Environment=PATH=%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=%h/.local/state/agent-dontletmedown/relay.sh
+ExecStart=%h/.local/state/wa-relay/relay.sh agent-dontletmedown
 Restart=always
 RestartSec=5
 

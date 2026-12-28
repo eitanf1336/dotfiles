@@ -1,0 +1,6 @@
+wa-relay: the shared WhatsApp relay engine (28 Dec 2026). Every relay made by `wa-add-agent` runs relay.sh from here;
+each agents/<name>/ folder holds that relay's conf, cursor and waiting messages (no other copy).
+Used by: every user unit whose ExecStart is wa-relay/relay.sh (grep -l wa-relay ~/.config/systemd/user/*.service).
+Owner: My Claude / wa-add-agent. Doc: ~/.local/state/WA-AGENTS.md. Source: ~/code/linux-setup/server/wa-relay on the laptop.
+removed/ = relays already taken out (kept for a look back), deletable any time.
+Can be deleted when: no unit uses it any more and Eitan says yes. One agent's folder goes with wa-add-agent --remove.
