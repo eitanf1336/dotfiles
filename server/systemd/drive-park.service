@@ -1,0 +1,7 @@
+[Unit]
+Description=Delete folders parked on Drive that nobody used for 30 days (drive-park)
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/code/linux-setup/bin/drive-park expire

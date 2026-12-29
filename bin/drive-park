@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""Free server disk by parking folders on Google Drive for 30 days.
+
+  drive-park park [--tar] PATH...   upload, verify by checksum, and only then remove the local copy
+  drive-park list                   what is parked, and until when
+  drive-park restore NAME           bring one back to its old path (counts as used: never auto-deleted)
+  drive-park used NAME              mark as used, so it is never auto-deleted
+  drive-park expire [--dry-run]     30 days after parking: unused -> Drive trash, used -> kept (drive-park.timer, daily)
+
+"Used" = restored or marked here, or anything inside was opened or changed on Drive after parking.
+--tar packs a folder as one .tar.zst (many small files, symlinks, git). Eitan's rule, 29 Dec 2026.
+State: ~/.local/state/drive-park/index.json   Log: ~/.local/state/drive-park/log
+"""
+import datetime as dt, fcntl, hashlib, json, os, shutil, subprocess, sys, urllib.parse, urllib.request
+from pathlib import Path
+
+HOME = Path.home()
+STATE = HOME / ".local/state/drive-park"
+INDEX, LOG = STATE / "index.json", STATE / "log"
+ROOT = "Backups/server-parked"
+DAYS = 30
+FLAGS = ["--bwlimit", "12M", "--retries", "5", "--low-level-retries", "20"]
+
+
+def now(): return dt.datetime.now(dt.timezone.utc)
+
+
+def log(msg):
+    line = f"{dt.datetime.now():%F %T} {msg}"
+    print(line, flush=True)
+    with LOG.open("a") as f: f.write(line + "\n")
+
+
+def load(): return json.loads(INDEX.read_text()) if INDEX.exists() else {}
+
+
+def update(name, **fields):
+    with (STATE / "lock").open("w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        d = load()
+        d.setdefault(name, {}).update(fields)
+        tmp = INDEX.with_suffix(".tmp")
+        tmp.write_text(json.dumps(d, indent=1, ensure_ascii=False))
+        tmp.replace(INDEX)
+
+
+def rclone(*a, **k): return subprocess.run(["rclone", *a], text=True, capture_output=True, **k)
+
+
+def snapshot(path):
+    """Every entry with its size and mtime, so any change during the upload is noticed."""
+    out = {}
+    for base, dirs, files in os.walk(path):
+        for n in dirs + files:
+            p = os.path.join(base, n)
+            s = os.lstat(p)
+            if os.path.isdir(p) and not os.path.islink(p): out[p] = "dir"
+            else: out[p] = (s.st_size, s.st_mtime_ns)
+    return out
+
+
+def no_delete(path):
+    hits = [p / "NO-DELETE" for p in [path, *path.parents] if (p / "NO-DELETE").exists()]
+    return hits + list(path.rglob("NO-DELETE*"))
+
+
+def upload_tar(path, remote):
+    h, size = hashlib.md5(), 0
+    tar = subprocess.Popen(["tar", "-C", str(path.parent), "-I", "zstd -3 -T1", "-cf", "-", path.name], stdout=subprocess.PIPE)
+    up = subprocess.Popen(["rclone", "rcat", *FLAGS, "--drive-chunk-size", "32M", remote], stdin=subprocess.PIPE)
+    while chunk := tar.stdout.read(1 << 20):
+        h.update(chunk); size += len(chunk); up.stdin.write(chunk)
+    up.stdin.close()
+    if tar.wait() or up.wait(): return f"tar rc {tar.returncode}, upload rc {up.returncode}"
+    r = rclone("md5sum", remote)
+    if r.returncode or r.stdout.split()[:1] != [h.hexdigest()]: return f"checksum on Drive differs: {r.stdout or r.stderr}"
+    log(f"  tar on Drive matches, md5 {h.hexdigest()}, {size/1e9:.2f} GB")
+
+
+def upload_raw(path, remote):
+    r = rclone("copy", str(path), remote, *FLAGS, "--transfers", "4", "--drive-chunk-size", "32M", "--create-empty-src-dirs")
+    if r.returncode: return "upload failed: " + r.stderr[-400:]
+    r = rclone("check", str(path), remote, "--one-way")
+    if r.returncode: return "check failed: " + r.stderr[-400:]
+    log("  " + " | ".join(l.split(": ", 1)[-1] for l in r.stderr.strip().splitlines()[-3:]))
+
+
+def park(paths, tar):
+    bad = 0
+    for raw in paths:
+        path = Path(raw).expanduser().absolute()
+        day = f"{dt.date.today():%Y-%m-%d}"
+        name = f"{day}-{path.name.lstrip('.').replace(' ', '-')}"
+        try:
+            if not path.is_dir() or path.is_symlink() or HOME not in path.parents:
+                raise RuntimeError("not a real folder inside home")
+            if name in load(): raise RuntimeError("already parked under this name")
+            if nd := no_delete(path): raise RuntimeError(f"NO-DELETE found: {nd[0]}")
+            before = snapshot(path)
+            links = [p for p in before if os.path.islink(p)]
+            if links and not tar: raise RuntimeError("has symlinks, use --tar")
+            size = sum(v[0] for v in before.values() if v != "dir")
+            remote = f"gdrive:{ROOT}/{name}/" + (f"{path.name}.tar.zst" if tar else path.name)
+            log(f"parking {path} ({size/1e9:.2f} GB, {len(before)} entries) -> {remote}")
+            if err := (upload_tar if tar else upload_raw)(path, remote): raise RuntimeError(err)
+            if snapshot(path) != before: raise RuntimeError("folder changed during the upload, local copy kept")
+            t = now()
+            update(name, path=str(path), remote=remote, tar=tar, bytes=size, parked=t.isoformat(),
+                   expires=(t + dt.timedelta(days=DAYS)).isoformat(), status="parked")
+            shutil.rmtree(path)
+            log(f"  verified on Drive, local copy removed. Drive copy expires {t + dt.timedelta(days=DAYS):%F} if unused")
+        except Exception as e:
+            bad += 1
+            log(f"  FAILED {path}: {e}. If it is still here, nothing was removed")
+    return bad
+
+
+def api(query):
+    rclone("about", "gdrive:")  # refreshes the saved token
+    conf = json.loads(rclone("config", "dump").stdout)["gdrive"]
+    req = urllib.request.Request("https://www.googleapis.com/drive/v3/files?" + urllib.parse.urlencode(query),
+                                 headers={"Authorization": "Bearer " + json.loads(conf["token"])["access_token"]})
+    return json.load(urllib.request.urlopen(req, timeout=60))
+
+
+def folder_id(name):
+    for e in json.loads(rclone("lsjson", f"gdrive:{ROOT}", check=True).stdout):
+        if e["Name"] == name: return e["ID"]
+
+
+def drive_use(name, since):
+    """First sign that something in the parked folder was opened or changed on Drive after `since`."""
+    todo, limit = [folder_id(name)], (since + dt.timedelta(hours=1)).isoformat()
+    if not todo[0]: raise RuntimeError("not found on Drive")
+    limit = dt.datetime.fromisoformat(limit)
+    while todo:
+        q, todo = " or ".join(f"'{i}' in parents" for i in todo[:40]), todo[40:]
+        page = ""
+        while page is not None:
+            r = api({"q": f"({q}) and trashed=false", "pageSize": 1000, "pageToken": page,
+                     "fields": "nextPageToken,files(id,name,mimeType,viewedByMeTime,modifiedTime,shared)"})
+            for f in r["files"]:
+                for k in ("viewedByMeTime", "modifiedTime"):
+                    if k in f and dt.datetime.fromisoformat(f[k].replace("Z", "+00:00")) > limit: return f"{f['name']} ({k} {f[k][:10]})"
+                if f["shared"]: return f"{f['name']} (shared)"
+                if f["mimeType"].endswith(".folder"): todo.append(f["id"])
+            page = r.get("nextPageToken")
+    return None
+
+
+def expire(dry):
+    msgs = []
+    for name, e in load().items():
+        if e["status"] != "parked" or (not dry and now() < dt.datetime.fromisoformat(e["expires"])): continue
+        try:
+            use = drive_use(name, dt.datetime.fromisoformat(e["parked"]))
+            if dry: log(f"{name}: expires {e['expires'][:10]}, use so far: {use or 'none'}"); continue
+            if use:
+                update(name, status="kept", why=use); msgs.append(f"kept {name}, it was used: {use}")
+            else:
+                r = rclone("purge", f"gdrive:{ROOT}/{name}", "--drive-use-trash=true")
+                if r.returncode: raise RuntimeError(r.stderr[-300:])
+                update(name, status="deleted", deleted=now().isoformat())
+                msgs.append(f"deleted {name} from Drive ({e['bytes']/1e9:.1f} GB, unused for {DAYS} days, still in the Drive trash for 30 more)")
+        except Exception as x:
+            log(f"{name}: expire FAILED, nothing deleted: {x}"); msgs.append(f"could not check {name}: {x}")
+    for m in msgs: log(m)
+    if msgs:
+        subprocess.run([str(HOME / ".local/bin/mainchat-tell"),
+                        "drive-park expire ran (Eitan's 30 day rule of 29 Dec 2026). Tell him in one short message: " + "; ".join(msgs)])
+
+
+def restore(name):
+    e = load()[name]
+    dst = Path(e["path"])
+    if dst.exists(): sys.exit(f"{dst} already exists, not touching it")
+    update(name, status="used", why="restored")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if e["tar"]:
+        c = subprocess.Popen(["rclone", "cat", e["remote"]], stdout=subprocess.PIPE)
+        t = subprocess.run(["tar", "-C", str(dst.parent), "-I", "zstd", "-xf", "-"], stdin=c.stdout)
+        ok = c.wait() == 0 and t.returncode == 0
+    else: ok = rclone("copy", e["remote"], str(dst), "--transfers", "4").returncode == 0
+    log(f"restore {name} -> {dst}: {'ok' if ok else 'FAILED'}")
+    return not ok
+
+
+def main():
+    STATE.mkdir(parents=True, exist_ok=True)
+    a = sys.argv[1:]
+    if not a or a[0] in ("-h", "--help"): print(__doc__); return 0
+    cmd, rest = a[0], a[1:]
+    if cmd == "park": return 1 if park([x for x in rest if x != "--tar"], "--tar" in rest) else 0
+    if cmd == "list":
+        for n, e in load().items(): print(f"{e['status']:8} until {e['expires'][:10]}  {e['bytes']/1e9:6.1f} GB  {n}  (was {e['path']})")
+        return 0
+    if cmd == "restore": return restore(rest[0])
+    if cmd == "used":
+        if rest[0] not in load(): sys.exit("no such parked folder, see: drive-park list")
+        update(rest[0], status="used", why="marked"); return 0
+    if cmd == "expire": expire("--dry-run" in rest); return 0
+    print(__doc__); return 2
+
+
+sys.exit(main())
