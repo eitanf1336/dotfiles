@@ -20,7 +20,7 @@ STATE = HOME / ".local/state/drive-park"
 INDEX, LOG = STATE / "index.json", STATE / "log"
 ROOT = "Backups/server-parked"
 DAYS = 30
-FLAGS = ["--bwlimit", "12M", "--retries", "5", "--low-level-retries", "20"]
+FLAGS = ["--bwlimit", "12M", "--retries", "5", "--low-level-retries", "80", "--drive-pacer-min-sleep", "500ms"]
 
 
 def now(): return dt.datetime.now(dt.timezone.utc)
