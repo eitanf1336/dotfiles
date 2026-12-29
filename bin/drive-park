@@ -8,7 +8,8 @@
   drive-park expire [--dry-run]     30 days after parking: unused -> Drive trash, used -> kept (drive-park.timer, daily)
 
 "Used" = restored or marked here, or anything inside was opened or changed on Drive after parking.
---tar packs a folder as one .tar.zst (many small files, symlinks, git). Eitan's rule, 29 Dec 2026.
+--tar packs a folder as one .tar.zst. Prefer it: Drive rate-limits per request, and many files crawl (29 Dec 2026: 200 KB/s).
+Eitan's rule, 29 Dec 2026.
 State: ~/.local/state/drive-park/index.json   Log: ~/.local/state/drive-park/log
 """
 import datetime as dt, fcntl, hashlib, json, os, shutil, subprocess, sys, urllib.parse, urllib.request
@@ -67,7 +68,7 @@ def no_delete(path):
 def upload_tar(path, remote):
     h, size = hashlib.md5(), 0
     tar = subprocess.Popen(["tar", "-C", str(path.parent), "-I", "zstd -3 -T1", "-cf", "-", path.name], stdout=subprocess.PIPE)
-    up = subprocess.Popen(["rclone", "rcat", *FLAGS, "--drive-chunk-size", "32M", remote], stdin=subprocess.PIPE)
+    up = subprocess.Popen(["rclone", "rcat", *FLAGS, "--drive-chunk-size", "128M", remote], stdin=subprocess.PIPE)
     while chunk := tar.stdout.read(1 << 20):
         h.update(chunk); size += len(chunk); up.stdin.write(chunk)
     up.stdin.close()
@@ -78,7 +79,7 @@ def upload_tar(path, remote):
 
 
 def upload_raw(path, remote):
-    r = rclone("copy", str(path), remote, *FLAGS, "--transfers", "4", "--drive-chunk-size", "32M", "--create-empty-src-dirs")
+    r = rclone("copy", str(path), remote, *FLAGS, "--transfers", "4", "--drive-chunk-size", "128M", "--create-empty-src-dirs")
     if r.returncode: return "upload failed: " + r.stderr[-400:]
     r = rclone("check", str(path), remote, "--one-way")
     if r.returncode: return "check failed: " + r.stderr[-400:]
