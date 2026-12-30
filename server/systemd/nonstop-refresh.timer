@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly, Friday 05:00, while the semester runs
+
+[Timer]
+OnCalendar=Fri 2027-01-*  05:00
+OnCalendar=Fri 2027-02-05,12  05:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

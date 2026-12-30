@@ -1,0 +1,11 @@
+[Unit]
+Description=Nonstop: fold new Moodle material into the exam prep app
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart="%h/code/Technion/Semester 5/ExamPrep/tools/refresh.sh"
+TimeoutStartSec=3h
+Nice=10
