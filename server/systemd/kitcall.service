@@ -1,0 +1,18 @@
+[Unit]
+Description=Kit Call, voice calls with Kit from Eitan's phone (127.0.0.1:7880, phone over tailscale serve)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=%h/code/MyProjects/KitCall/server
+Environment=PATH=%h/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 kitcall.py serve
+Restart=always
+RestartSec=3
+TimeoutStopSec=60
+KillMode=mixed
+MemoryMax=1200M
+UMask=0077
+
+[Install]
+WantedBy=default.target
