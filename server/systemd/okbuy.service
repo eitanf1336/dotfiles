@@ -1,0 +1,17 @@
+[Unit]
+Description=OkBuy, purchases waiting for Eitan's OK (127.0.0.1:7870 and 7871, phone over tailscale serve)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=%h/code/MyProjects/OkBuy/server
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 okbuy.py serve
+Restart=always
+RestartSec=3
+MemoryMax=300M
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target
