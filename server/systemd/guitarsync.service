@@ -1,0 +1,17 @@
+[Unit]
+Description=Guitar Path sync, laptop and phone progress (127.0.0.1:7890, phone over tailscale serve)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=%h/guitar/server
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/node guitarsync.js serve
+Restart=always
+RestartSec=3
+MemoryMax=300M
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target
