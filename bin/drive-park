@@ -67,7 +67,7 @@ def no_delete(path):
 
 def upload_tar(path, remote):
     h, size = hashlib.md5(), 0
-    tar = subprocess.Popen(["tar", "-C", str(path.parent), "-I", "zstd -3 -T1", "-cf", "-", path.name], stdout=subprocess.PIPE)
+    tar = subprocess.Popen(["tar", "-C", str(path.parent), "-I", "zstd -3 -T1", "-cf", "-", "--", path.name], stdout=subprocess.PIPE)
     up = subprocess.Popen(["rclone", "rcat", *FLAGS, "--drive-chunk-size", "128M", remote], stdin=subprocess.PIPE)
     while chunk := tar.stdout.read(1 << 20):
         h.update(chunk); size += len(chunk); up.stdin.write(chunk)
