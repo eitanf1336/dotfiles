@@ -75,14 +75,16 @@ FAR
   log "laptop projects: $n copied, $bad failed; loose files $(du -sh "$D" | cut -f1)"
 }
 
+# Google refuses the LAST request of an upload ("requests per minute" of rclone's shared key). Small pieces mean only a
+# small tail is sent again; with 64 MB pieces every refusal resent the whole file and nothing ever finished.
 copy_drive() {   # data first, snapshots last: a snapshot on Drive always has all its data there
   local d try
   for try in $(seq "${TRIES:-40}"); do
     for d in config keys data index snapshots; do
       [ -e "$REPO/$d" ] || continue
       if [ "$d" = config ]; then set -- copyto "$REPO/config" "$REMOTE/config"; else set -- copy "$REPO/$d" "$REMOTE/$d"; fi
-      "$RC" "$@" --size-only --transfers 2 --checkers 2 --tpslimit 2 --drive-chunk-size 64M --bwlimit 3M \
-        --retries 1 --low-level-retries 10 --log-level ERROR >> "$LOG" 2>&1 || { d=failed; break; }
+      "$RC" "$@" --size-only --transfers 1 --checkers 2 --tpslimit 2 --drive-chunk-size 8M --drive-pacer-min-sleep 500ms --bwlimit 3M \
+        --retries 1 --low-level-retries 60 --log-level ERROR >> "$LOG" 2>&1 || { d=failed; break; }
     done
     [ "$d" != failed ] && return 0
     log "Drive refused part of the copy (try $try), again in ${PAUSE:-180} s"; sleep "${PAUSE:-180}"
