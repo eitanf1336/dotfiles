@@ -114,9 +114,11 @@ for a in json.load(sys.stdin):
 fi
 
 # Defined after the lib on purpose: replaces its one-group version.
-say_group(){ local g; for g in $GROUPS_TO; do
+# An open group is read by the whole family: one short Hebrew line there instead of the technical English one.
+say_group(){ local g t; for g in $GROUPS_TO; do
+  t=$1; python3 -c 'import json,sys; sys.exit(json.load(open(sys.argv[1]))["groups"][sys.argv[2]].get("open") is not True)' "${WA_AGENTS:-$STATE/wa-agents.json}" "$g" 2>/dev/null && t="קיבלתי! אני באמצע משהו, אענה מיד כשאסיים."
   curl -s -m 10 -X POST "$BRIDGE/api/send" -H 'Content-Type: application/json' \
-    -d "$(python3 -c 'import json,sys; print(json.dumps({"recipient":sys.argv[1],"message":sys.argv[2]}))' "$g" "[$NAME] $1")" >/dev/null 2>&1; done; }
+    -d "$(python3 -c 'import json,sys; print(json.dumps({"recipient":sys.argv[1],"message":sys.argv[2]}))' "$g" "[$NAME] $t")" >/dev/null 2>&1; done; }
 
 if [ "$2" = "--say" ]; then
   f=$(mktemp); printf '[%s %s] %s\n' "$TAG" "$(newtok)" "$3" > "$f"; deliver "$f"; rm -f "$f"; exit 0
