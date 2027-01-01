@@ -48,12 +48,13 @@ while IFS= read -r -d '' g; do
 done
 FAR
   rm -f "$B/laptop-failed"; export L B LOG     # five at a time; the "laptop" ssh alias carries the connection
-  # no remote: a full mirror. On GitHub already: only the commits it does not have, as a git bundle.
+  # no remote: a full mirror. On GitHub already: only the commits it does not have, as a git bundle
+  # (restore: clone it from GitHub, then git bundle unbundle FILE).
   tr '\n' '\0' < "$B/laptop-list" | xargs -0 -P 5 -I{} bash -c 'r=${1#* }; g="$L/$r.git"
     { if [ "${1%% *}" = all ]; then [ -d "$g" ] || { mkdir -p "$g"; git init -q --bare "$g"; }
         git -C "$g" fetch -q --no-auto-gc --update-shallow "laptop:$r" "+refs/heads/*:refs/heads/*" "+refs/tags/*:refs/tags/*" "+HEAD:refs/laptop/HEAD" < /dev/null
       else b="$L/$r.unpushed.bundle"; mkdir -p "$(dirname "$b")"
-        printf "cd ~; git -C %q bundle create -q - --branches --not --remotes" "$r" | ssh laptop bash -s > "$b.part" && [ -s "$b.part" ] && mv "$b.part" "$b"
+        printf "cd ~; cd %q || exit 1; F=; [ \$(git rev-list --disk-usage --objects --branches --not --remotes) -gt 300000000 ] && F=--filter=blob:limit=5m && echo \"over 300 MB: files above 5 MB left out of \$PWD\" >&2; git bundle create -q - \$F --branches --not --remotes" "$r" | ssh laptop bash -s > "$b.part" && [ -s "$b.part" ] && mv "$b.part" "$b"
       fi; } >> "$LOG" 2>&1 || echo "$r" >> "$B/laptop-failed"' _ {}
   bad=$(cat "$B/laptop-failed" 2>/dev/null | wc -l); n=$(( $(wc -l < "$B/laptop-list") - bad ))
   [ "$bad" = 0 ] || log "warning: not copied: $(paste -sd, "$B/laptop-failed")"

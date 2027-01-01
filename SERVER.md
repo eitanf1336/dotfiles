@@ -312,7 +312,7 @@ Late grandpa Chaim's ThinkPad E570 (GTX 950M), Ubuntu 26.04 on its NVMe since 2 
   Google behaving: restic writes to the server's disk (`~/.local/share/kit-backup/repo`), then the finished files are copied to the laptop
   (`~/.local/share/kit-backup/server-repo`) and to `gdrive:Backups/kit-core-server`, and a refused upload is simply repeated. Holds: Claude's memory,
   Kit's notes, skills, hooks, settings by name (never a browser profile), keys, relay state, the WhatsApp database, and every laptop project whose
-  commits are nowhere else (`laptop-git`, bare mirrors pulled at the start of each run) with its loose files and signing keys (`laptop-files`; a project
+  commits are not on GitHub (`laptop-git`: a mirror, or only the unpushed commits, without files over 5 MB when those pass 300 MB) with its loose files and signing keys (`laptop-files`; a project
   with over 300 MB of loose files is skipped and named in the log). NOT in it: chats (a deleted chat must leave every backup), photos, videos, big renders.
   Password: `server.pass`, on both machines. `kit-backup status`, `kit-backup test` (restores the memory from Drive and compares). It never deletes.
 - git bundle of `robot_knot_tying` (all refs, 15 Nov 2026): server `~/backups/git-bundles/`, Drive `Backups/git-bundles/`.
