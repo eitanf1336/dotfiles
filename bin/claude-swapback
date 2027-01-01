@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""claude-swapback: this machine is on a borrowed Claude login for a while; bring it home on time.
+
+  claude-swapback arm --away eden --home dad --at "2027-01-01 23:00"   remember the plan (then the timer does the rest)
+  claude-swapback tick      one round: due -> swap home; away login nearly used up or refused -> swap home early
+  claude-swapback status
+
+Runs on each machine by itself (claude-swapback.timer, every minute), so one machine being off
+does not hold up the other, and a machine that slept through the hour moves when it wakes.
+Only ever calls `claude-account use <home> --force`; running chats follow without a restart.
+"""
+import argparse, datetime as dt, json, os, subprocess, sys, time, urllib.error, urllib.request
+H = os.path.expanduser("~"); A = H + "/.claude/accounts"
+D = H + "/.local/state/claude-swapback"; S = D + "/plan.json"
+LIMIT = 0.97            # leave before chats start getting refused
+def rj(p):
+    try: return json.load(open(p))
+    except Exception: return {}
+def save(p):
+    os.makedirs(D, exist_ok=True); json.dump(p, open(S + ".tmp", "w"), indent=1); os.replace(S + ".tmp", S)
+def log(t):
+    os.makedirs(D, exist_ok=True); print(t)
+    open(D + "/log", "a").write(f"{dt.datetime.now():%F %T} {t}\n")
+def live(): return (rj(H + "/.claude/.credentials.json").get("claudeAiOauth") or {}).get("accessToken") or ""
+def active():
+    try: return open(A + "/active").read().strip()
+    except OSError: return ""
+def probe():
+    """(HTTP code, weekly part used, 'rejected' or not) for the login this machine is on now."""
+    b = {"model": "claude-haiku-5-5", "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}],
+         "system": "You are Claude Code, Anthropic's official CLI for Claude."}
+    r = urllib.request.Request("https://api.anthropic.com/v1/messages", data=json.dumps(b).encode(), headers={
+        "Authorization": "Bearer " + live(), "anthropic-beta": "oauth-2025-04-20",
+        "anthropic-version": "2023-06-01", "content-type": "application/json"})
+    try:
+        x = urllib.request.urlopen(r, timeout=30); h, c = x.headers, x.status
+    except urllib.error.HTTPError as e: h, c = e.headers, e.code
+    g = lambda k: h.get("anthropic-ratelimit-unified-" + k)
+    return c, float(g("7d-utilization") or 0), g("status") == "rejected", g("7d-reset")
+def tell(t):
+    for c in (["mainchat-tell", t], ["ssh", "-o", "ConnectTimeout=10", "server", "~/.local/bin/mainchat-tell", "'" + t.replace("'", "") + "'"]):
+        try:
+            if subprocess.run(c, capture_output=True, timeout=40).returncode == 0: return
+        except Exception: pass
+    log("could not tell the main chat")
+def home(p, why):
+    r = subprocess.run([next(x for x in (H + "/.local/bin/claude-account", H + "/bin/claude-account") if os.path.exists(x)),
+                        "use", p["home"], "--force"], capture_output=True, text=True, timeout=150)
+    want = (rj(f"{A}/{p['home']}/credentials.json").get("claudeAiOauth") or {}).get("accessToken")
+    try: code = probe()[0]
+    except Exception as e: code = str(e)[:60]
+    ok = active() == p["home"] and live() == want and code == 200
+    log(f"swap home ({why}): rc={r.returncode} active={active()} test call={code} -> {'OK' if ok else 'NOT OK, next try in a minute'}")
+    if not ok: log((r.stdout + r.stderr)[-400:])
+    p["tries"] = p.get("tries", 0) + 1
+    if ok: p["state"] = "done"
+    save(p)
+    if ok or p["tries"] in (3, 30):
+        tell(f"claude-swapback on {os.uname().nodename}: {'moved back to ' + p['home'] if ok else 'could NOT move back to ' + p['home']} ({why}). Log ~/.local/state/claude-swapback/log")
+def tick():
+    p = rj(S)
+    if p.get("state") != "armed": return
+    if dt.datetime.now() >= dt.datetime.fromisoformat(p["at"]): return home(p, "on time")
+    if active() == p["home"]:
+        p["state"] = "done"; save(p); return log("already home, someone moved it by hand")
+    if active() != p["away"] or time.time() - p.get("last_t", 0) < 290: return
+    try: code, used, refused, _ = probe()
+    except Exception as e: return log(f"probe failed: {str(e)[:80]}")
+    p.update(last_t=time.time(), last=used, last_code=code)
+    bad = refused or used >= LIMIT or code in (401, 403)
+    p["bad"] = p.get("bad", 0) + 1 if bad else 0
+    save(p)
+    if refused or used >= LIMIT or p["bad"] >= 2: home(p, f"{p['away']} at {used:.0%}, answer {code}")
+if __name__ == "__main__":
+    a = argparse.ArgumentParser(); a.add_argument("do", choices=["arm", "tick", "status"])
+    a.add_argument("--away"); a.add_argument("--home"); a.add_argument("--at"); a = a.parse_args()
+    if a.do == "arm":
+        if not (a.away and a.home and a.at): sys.exit("arm needs --away --home --at")
+        dt.datetime.fromisoformat(a.at)
+        save({"state": "armed", "away": a.away, "home": a.home, "at": a.at}); log(f"armed: {a.away} until {a.at}, then {a.home}")
+    elif a.do == "tick": tick()
+    else: print(json.dumps(rj(S), indent=1), "\nlive:", active())

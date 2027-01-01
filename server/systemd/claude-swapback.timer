@@ -1,0 +1,7 @@
+[Unit]
+Description=Every minute: is the borrowed Claude login due back (claude-swapback)
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=1s
+[Install]
+WantedBy=timers.target

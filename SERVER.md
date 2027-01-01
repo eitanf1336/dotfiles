@@ -92,6 +92,9 @@ Eitan has two Linux machines on one Tailscale network:
   `publish-nag.timer` (09/13/17/21) re-sends any still-open problem to My Claude; silent when all is well.
 - `claude-login-watch.timer` (server AND laptop): a Claude login ends on a fixed date; this warns in My Claude
   5 d, 2 d, 1 d and 6 h before, and when one is dead. State: `claude-login-watch --show`.
+- `claude-swapback.timer` (server AND laptop, every minute): when a machine is lent to another Claude login for a while,
+  brings it home at a set time, or earlier if that login is 97% used or refused. Each machine does its own swap.
+  `claude-swapback arm --away eden --home dad --at "YYYY-MM-DD HH:MM"` right after `claude-account use eden --force`; `status` shows it.
 - Deed job: see `~/fleet-staging/deed-cutover.sh` (moves the deed chat, watcher, canary, push-limits and the
   deed login to the server; after it, `claude-c-deed` opens the deed board ON the server over ssh).
 

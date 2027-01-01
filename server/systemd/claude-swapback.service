@@ -1,0 +1,6 @@
+[Unit]
+Description=Bring a borrowed Claude login back on time (claude-swapback)
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/bin/claude-swapback tick
