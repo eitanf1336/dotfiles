@@ -2,7 +2,7 @@
 Description=Nightly small backup (kit-backup)
 
 [Timer]
-OnCalendar=*-*-* 05:30:00
+OnCalendar=*-*-* 01:30:00
 Persistent=true
 
 [Install]

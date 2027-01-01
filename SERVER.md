@@ -308,7 +308,7 @@ Late grandpa Chaim's ThinkPad E570 (GTX 950M), Ubuntu 26.04 on its NVMe since 2 
 - Laptop HOLD (15 Nov 2026): `~/.config/restic/laptop.HOLD` makes the daily laptop run a no-op while a disk-level undelete may
   still run on /home, and restic's cache sits in RAM (`RESTIC_CACHE_DIR=/tmp/restic-cache` in `laptop.env`). `home-backup start-first`
   lifts the hold and starts the first full run; afterwards set the cache to `/home/eitan/.cache/restic`.
-- **`kit-backup`** (`bin/kit-backup`, runs on the SERVER, `kit-backup.timer` 05:30, since 1 Jan 2027) = the small backup that does not depend on
+- **`kit-backup`** (`bin/kit-backup`, runs on the SERVER, `kit-backup.timer` 01:30, before home-backup, since 1 Jan 2027) = the small backup that does not depend on
   Google behaving: restic writes to the server's disk (`~/.local/share/kit-backup/repo`), then the finished files are copied to the laptop
   (`~/.local/share/kit-backup/server-repo`) and to `gdrive:Backups/kit-core-server`, and a refused upload is simply repeated. Holds: Claude's memory,
   Kit's notes, skills, hooks, settings by name (never a browser profile), keys, relay state, the WhatsApp database, and every laptop project whose
