@@ -1,0 +1,9 @@
+[Unit]
+Description=Small backup of Claude's memory, notes, settings and WhatsApp history (local, laptop, Google Drive)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/kit-backup run
+Nice=10
+TimeoutStartSec=6h

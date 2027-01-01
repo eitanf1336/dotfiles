@@ -11,6 +11,7 @@ Environment=PATH=%h/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 Environment=BRIDGE_LISTEN=127.0.0.1:8080
 Environment=BRIDGE_MEDIA_LOG=/home/eitan/.config/claude-whatsapp/history.jsonl
 Environment=BRIDGE_MEDIA_LOG_JID=120363410856554324@g.us
+Environment=BRIDGE_MARK_UNREAD_REGISTRY=/home/eitan/.local/state/wa-agents.json
 Environment=BRIDGE_MEDIA_KEEP_DIR=/home/eitan/.cache/whatclaude/sent
 Environment=BRIDGE_MEDIA_KEEP_BYTES=2147483648
 ExecStart=/home/eitan/code/whatsapp-mcp/whatsapp-bridge/whatsapp-bridge-bin
