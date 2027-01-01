@@ -1,0 +1,20 @@
+[Unit]
+Description=OkBuy's shop browser: the broker, the buyer (claude) and one hidden Chrome while an order is prepared
+After=network-online.target okbuy.service
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=%h/code/MyProjects/OkBuy/server
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env node --no-warnings broker.js
+Restart=always
+RestartSec=3
+TimeoutStopSec=20
+# The broker alone. Chrome (1700M) and the buyer (900M) run in scopes of their own, only while they are needed
+MemoryMax=300M
+LimitCORE=0
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target
