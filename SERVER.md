@@ -309,6 +309,11 @@ Late grandpa Chaim's ThinkPad E570 (GTX 950M), Ubuntu 26.04 on its NVMe since 2 
   (26 h). Log `~/.local/state/home-backup/<profile>.log`; `home-backup status` shows snapshots and the last success.
 - Restore: `home-backup restic restore latest --host laptop --include /home/eitan/code/X --target /tmp/restore`
   (or `home-backup restic mount /tmp/m`). Proof the repo works: `home-backup restore-test`.
+- **Full copy by parts: `drive-snapshot`** (`bin/drive-snapshot`, both machines, 2 Jan 2027). `home-backup` still has never finished, so this
+  sends the whole machine as tar+zstd in 500 MB parts to `gdrive:Backups/<laptop|server>-2027-01-02/`. Unit `drive-snapshot`,
+  `drive-snapshot status`, log `~/.local/state/drive-snapshot/log`; finished groups have a marker in `done/`, so starting it again continues.
+  Restore is in the script's header (group `secrets` is encrypted with the restic password). No chats in it, on purpose.
+  While it runs on the laptop, `~/.config/restic/laptop.HOLD` pauses `home-backup`; the unit removes the hold at its end.
 - Laptop HOLD (15 Nov 2026): `~/.config/restic/laptop.HOLD` makes the daily laptop run a no-op while a disk-level undelete may
   still run on /home, and restic's cache sits in RAM (`RESTIC_CACHE_DIR=/tmp/restic-cache` in `laptop.env`). `home-backup start-first`
   lifts the hold and starts the first full run; afterwards set the cache to `/home/eitan/.cache/restic`.

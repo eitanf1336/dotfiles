@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# drive-snapshot: one full copy of the laptop's files to Google Drive, in big archive parts (2 Jan 2027, his order: back up everything now).
+# Why not restic: thousands of small uploads get throttled on rclone's shared key; 1 GB parts go through at full speed.
+# Each group = tar + zstd cut into 500 MB parts: gdrive:Backups/laptop-2027-01-02/<group>.tar.zst.000, .001 ...
+# Restore: rclone copy the parts of a group, then: cat <group>.tar.zst.* | zstd -d | tar -x
+# Group "secrets" is also encrypted with ~/.config/restic/laptop.pass: cat secrets.* | gpg -d | zstd -d | tar -x
+# Google refuses many requests on the shared key and rclone sends that piece again, so several parts go up side by side.
+# Only ever adds files on Drive. Chats (~/.claude) are NOT in here: deleted chats must be able to leave every backup.
+# A finished group leaves a marker in $S/done, so a restart continues with the next group. Log: $S/log
+set -uo pipefail; export SHELL=/bin/bash
+S=$HOME/.local/state/drive-snapshot; T=$S/tmp; P=laptop; RC=$HOME/bin/rclone; LIM=3M; JOBS=3
+[ "$(hostname)" = eitan-vivobook-server ] && { P=server; RC=$HOME/.local/lib/rclone-1.74/rclone; LIM=${LIMIT:-2M}; JOBS=1; }
+DEST=gdrive:Backups/$P-2027-01-02
+mkdir -p "$T" "$S/done" "$S/sizes"; cd "$HOME" || exit 1
+exec 9>"$S/lock"; flock -n 9 || { echo "already running"; exit 0; }
+log() { printf '[%s] %s\n' "$(date '+%F %T')" "$*" | tee -a "$S/log"; }
+grep -vE '^\s*(#|$)|^/' "$HOME/code/linux-setup/backup/$P.excludes" > "$S/ex"
+printf '%s\n' 'MinecraftArena/runs-from-server' 'MinecraftArena/runs' 'apeirion-processing/downloads' chat-trash >> "$S/ex"
+printf '%s\n' '.env' '.env.*' '*.pem' '*.keystore' '*.jks' '*.p12' 'credentials.json' 'client_secret*.json' 'token.json' '*.pass' > "$S/secret-names"
+put() {   # file remote-name: try until it is there (rclone compares the checksum itself)
+  local n; for n in $(seq 1 40); do
+    "$RC" copyto "$1" "$DEST/$2" --drive-chunk-size 32M --bwlimit $LIM --low-level-retries 200 --retries 3 2>>"$S/rclone.log" && return 0
+    log "retry $n: $2"; sleep $(( n < 10 ? 30 : 180 )); done; return 1; }
+sendpart() {   # upload one part, note its size, free the disk
+  put "$T/$1" "$1" && stat -c "%s $1" "$T/$1" >> "$S/sizes/${1%%.tar*}"; rm -f "$T/$1" "$T/$1.up"; }
+take() {   # split's filter: save the part, hand it to a background upload, at most $JOBS at once
+  local n
+  while n=("$T"/*.up); [ -e "${n[0]}" ] && [ ${#n[@]} -ge "$JOBS" ]; do sleep 2; done
+  cat > "$T/$FILE" || return 1; : > "$T/$FILE.up"; sendpart "$FILE" < /dev/null > /dev/null 2>&1 & }
+export -f put log sendpart take; export S T DEST RC LIM JOBS
+group() {   # name, paths...
+  local g=$1; shift; [ -e "$S/done/$g" ] && return 0
+  local p=() x; for x in "$@"; do [ -e "$x" ] && p+=("$x"); done; [ ${#p[@]} -gt 0 ] || return 0
+  rm -f "$T"/*; : > "$S/sizes/$g"; log "start $g"
+  local enc=(cat) ex=(--exclude-from="$S/ex" --exclude-from="$S/secret-names")
+  if [ "$g" = secrets ]; then ex=(--exclude-from="$S/ex"); enc=(gpg --batch --yes --pinentry-mode loopback --passphrase-file "$HOME/.config/restic/$P.pass" -c -o -); fi
+  G=$g nice -n 15 ionice -c3 tar -c --one-file-system --warning=no-file-changed --warning=no-file-removed --warning=no-file-ignored "${ex[@]}" "${p[@]}" 2>>"$S/tar.log" \
+   | nice -n 15 zstd -3 -T3 -q | "${enc[@]}" | split -b 500M -d -a 3 --filter='take' - "$g.tar.zst."
+  local st=("${PIPESTATUS[@]}"); while compgen -G "$T/*.up" > /dev/null; do sleep 2; done   # the last uploads
+  if [ "${st[0]}" -gt 1 ]; then log "warning $g: tar $(tail -1 "$S/tar.log")"; fi
+  if [ "${st[1]}" != 0 ] || [ "${st[2]}" != 0 ] || [ "${st[3]}" != 0 ] || [ "${st[0]}" -gt 2 ]; then log "FAILED $g (${st[*]})"; return 1; fi
+  # compare every part's size on Drive with what was made here
+  if diff <(sort -k2 "$S/sizes/$g") <("$RC" lsf --format sp --separator ' ' --include "$g.tar.zst.*" "$DEST" | sort -k2) >> "$S/log"; then
+    touch "$S/done/$g"; log "done $g: $(awk '{s+=$1} END{printf "%.1f GB in %d parts", s/1e9, NR}' "$S/sizes/$g")"
+  else log "FAILED $g: Drive does not match"; return 1; fi; }
+secret_list() { find code fleet-staging guitar arena-film \( -name node_modules -o -name .venv -o -name venv -o -name chat-trash \) -prune -o -type f \( -name '.env' -o -name '.env.*' -o -name '*.pem' -o -name '*.keystore' -o -name '*.jks' -o -name '*.p12' -o -name 'credentials.json' -o -name 'client_secret*.json' -o -name 'token.json' \) -print0 2>/dev/null; }
+all() {
+  local sec=() c=() x; mapfile -d '' sec < <(secret_list)
+  # settings: everything in .config except browsers and app caches (never a browser profile)
+  for x in .config/*; do case "${x,,}" in *chrom*|*brave*|*firefox*|*mozilla*|*edge*|*vivaldi*|*opera*|*discord*|*slack*|*spotify*|*/code|*electron*) ;; *) [ "$(du -sm "$x" 2>/dev/null | cut -f1)" -lt 300 ] && [ -z "$(find "$x" -maxdepth 4 \( -name 'Login Data' -o -name 'Local State' \) -print -quit 2>/dev/null)" ] && c+=("$x") || log "secrets: skipped $x";; esac; done
+  group secrets "${c[@]}" .ssh .claude/CLAUDE.md .claude/settings.json .claude/skills .claude/hooks .claude/commands .claude/prompts .bashrc .profile .gitconfig "${sec[@]}"
+  group personal Documents Desktop Pictures bin .local/bin
+  group school code/Technion/"Semester 1" code/Technion/"Semester 2" code/Technion/"Semester 3" code/Technion/"Semester 4" code/Technion/"Semester 5" code/Technion/CheatSheets code/Technion/do-in-moodle code/Technion/Other code/Technion/recordings code/Technion/*.pdf code/Technion/majority-explainer code/learning code/cv-course
+  local big='MinecraftArena|Apeirion|CuteWorld|TheAIGames|DeedPortal|bible-prints'; local a=()
+  for x in code/MyProjects/* code/MyLittleProjects/* code/SmallProjects/*; do [[ ${x##*/} =~ ^($big)$ ]] || a+=("$x"); done
+  for x in code/*; do case ${x##*/} in Technion|learning|cv-course|MyProjects|MyLittleProjects|SmallProjects|DistillSignal) ;; *) a+=("$x");; esac; done
+  group projects "${a[@]}" guitar twisted-plan apeirion-brand trips outbox
+  group cuteworld code/MyProjects/CuteWorld
+  group stone code/SmallProjects/bible-prints
+  group deedportal code/MyLittleProjects/DeedPortal
+  group aigames code/MyProjects/TheAIGames
+  group research code/Technion/Research code/DistillSignal lab_ckpts
+  group apeirion code/MyProjects/Apeirion
+  group films arena-film heists_render fleet-staging
+  group videos Videos
+  group downloads Downloads
+  group minecraft code/MyProjects/MinecraftArena
+}
+all_server() {   # only what the laptop and kit-backup do not already hold
+  local sec=() a=() x; mapfile -d '' sec < <(secret_list)
+  group secrets "${sec[@]}"
+  group data .local/share/the-dashboard .local/share/groupfinder .local/share/nonstop .local/share/focusrace-ops code/learning/data home backups guitar
+  for x in code/MyProjects/* code/MyLittleProjects/* code/SmallProjects/* code/claude-stuff code/linux-setup; do case ${x##*/} in DeedPortal|Ervin-bots-org|MinecraftArena) ;; *) a+=("$x");; esac; done
+  group projects "${a[@]}"
+  group rest work apps git scratch social-render cotube-data shorts-render twisted-plan tts launch-recorder-data
+  group ervin code/MyProjects/Ervin-bots-org
+  group school "code/Technion/Semester 5" code/Technion/Research
+  group deedportal code/MyLittleProjects/DeedPortal
+  group videos Videos
+}
+[ $P = server ] && all() { all_server; }
+case "${1:-run}" in
+  run) all; log "second pass"; all
+       n=$(ls "$S/done" | wc -l); log "FINISHED: $n groups on Drive";;
+  status) tail -n 15 "$S/log"; ls "$S/done";;
+  one) shift; group "$@";;
+esac
