@@ -12,6 +12,7 @@
 # WHERE=laptop: ../laptop-chat-relay-lib.sh over ssh. The batch waits in relay-pending, so a restart never loses it.
 HERE=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
 STATE=$HOME/.local/state
+export PATH=$HOME/.local/bin:$HOME/bin:/usr/local/bin:$PATH   # a timer starts --say with a bare PATH
 DIR=$HERE/agents/$1
 [ -n "$1" ] && [ -f "$DIR/conf" ] || { echo "relay.sh: no conf for '$1'" >&2; exit 1; }
 set -a; . "$DIR/conf"; set +a
