@@ -18,9 +18,9 @@ grep -vE '^\s*(#|$)|^/' "$HOME/code/linux-setup/backup/$P.excludes" > "$S/ex"
 printf '%s\n' 'MinecraftArena/runs-from-server' 'MinecraftArena/runs' 'apeirion-processing/downloads' chat-trash >> "$S/ex"
 printf '%s\n' '.env' '.env.*' '*.pem' '*.keystore' '*.jks' '*.p12' 'credentials.json' 'client_secret*.json' 'token.json' '*.pass' > "$S/secret-names"
 put() {   # file remote-name: try until it is there (rclone compares the checksum itself)
-  local n; for n in $(seq 1 40); do
-    "$RC" copyto "$1" "$DEST/$2" --drive-chunk-size 32M --bwlimit $LIM --low-level-retries 200 --retries 3 2>>"$S/rclone.log" && return 0
-    log "retry $n: $2"; sleep $(( n < 10 ? 30 : 180 )); done; return 1; }
+  local n; for n in $(seq 1 2000); do
+    "$RC" copyto "$1" "$DEST/$2" --drive-chunk-size 32M --bwlimit $LIM --low-level-retries 40 --retries 1 --timeout 60s --contimeout 20s 2>>"$S/rclone.log" && return 0
+    log "retry $n: $2"; sleep $(( n < 10 ? 20 : 60 )); done; return 1; }
 sendpart() {   # upload one part, note its size, free the disk
   put "$T/$1" "$1" && stat -c "%s $1" "$T/$1" >> "$S/sizes/${1%%.tar*}"; rm -f "$T/$1" "$T/$1.up"; }
 take() {   # split's filter: save the part, hand it to a background upload, at most $JOBS at once

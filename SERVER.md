@@ -309,6 +309,9 @@ Late grandpa Chaim's ThinkPad E570 (GTX 950M), Ubuntu 26.04 on its NVMe since 2 
   (26 h). Log `~/.local/state/home-backup/<profile>.log`; `home-backup status` shows snapshots and the last success.
 - Restore: `home-backup restic restore latest --host laptop --include /home/eitan/code/X --target /tmp/restore`
   (or `home-backup restic mount /tmp/m`). Proof the repo works: `home-backup restore-test`.
+- **Room siren: `room-siren`** (user unit on the server AND the laptop, both on purpose; code laptop `~/code/MyLittleProjects/RoomSiren`, 2 Jan 2027).
+  A Home Front Command alert for Netanya West = loud siren and red-white screens. SAFETY: never stop, mute or freeze it; after touching sound, the kiosk
+  or blackout-screens run `room_siren.py quiet`. Loud `test` only when he asks.
 - **Full copy by parts: `drive-snapshot`** (`bin/drive-snapshot`, both machines, 2 Jan 2027). `home-backup` still has never finished, so this
   sends the whole machine as tar+zstd in 500 MB parts to `gdrive:Backups/<laptop|server>-2027-01-02/`. Unit `drive-snapshot`,
   `drive-snapshot status`, log `~/.local/state/drive-snapshot/log`; finished groups have a marker in `done/`, so starting it again continues.
